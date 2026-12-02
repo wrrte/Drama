@@ -1,7 +1,10 @@
 import argparse
 import csv
 import os
+from pathlib import Path
 import re
+import sqlite3
+import sys
 from datetime import datetime, timezone
 
 RUN_NAME_RE = re.compile(
@@ -44,14 +47,37 @@ def is_missing(value):
     return value is None or str(value).strip().lower() in {"", "n/a", "na", "nan", "none"}
 
 
-def main():
-    import wandb
+def main(argv=None):
+    if __package__ in (None, ""):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from queue_train import experiment_name, gpu_type, queue_directory
 
-    parser = argparse.ArgumentParser(description="Export Drama WandB runs to CSV.")
+    parser = argparse.ArgumentParser(description="Export Drama W&B runs or tracked queue experiments.")
     parser.add_argument("--entity", default=os.getenv("WANDB_ENTITY", "choemj-kaist"))
     parser.add_argument("--project", default=os.getenv("WANDB_PROJECT", "Mamba_dreamer"))
-    parser.add_argument("--output", default="drama_wandb_runs.csv")
-    args = parser.parse_args()
+    parser.add_argument("--output")
+    parser.add_argument("--experiment", type=experiment_name)
+    parser.add_argument("--list-experiments", action="store_true")
+    parser.add_argument("--queue-dir", action="append", type=Path, help="Read a queue directory. Repeat to merge hosts.")
+    parser.add_argument("--gpu-type", type=gpu_type)
+    parser.add_argument("--job-id", action="append")
+    parser.add_argument("--offline", action="store_true", help="Read tracked jobs and local training records")
+    parser.add_argument("--excel", action="store_true")
+    parser.add_argument("--excel-output", type=Path)
+    args = parser.parse_args(argv)
+    if any((args.experiment, args.list_experiments, args.queue_dir, args.gpu_type, args.job_id,
+            args.offline, args.excel, args.excel_output)):
+        from results.queue_report import main as report_queue
+
+        args.queue_dir = args.queue_dir or [queue_directory()]
+        try:
+            return report_queue(args)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            parser.exit(1, f"Drama result report: {error}\n")
+
+    import wandb
+
+    args.output = args.output or "drama_wandb_runs.csv"
 
     api_key_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".wandb_api_key"))
     if os.path.isfile(api_key_path):
@@ -76,6 +102,9 @@ def main():
     updated_count = 0
 
     for run in runs:
+        if run.config.get("DramaQueue"):
+            rows_by_id.pop(run.id, None)
+            continue
         previous_row = existing_rows.get(run.id)
         # Running runs must be refreshed, including after they finish.
         if (

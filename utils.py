@@ -49,7 +49,7 @@ class Logger():
 
 
 class WandbLogger:
-    def __init__(self, config, project=None, mode='online'):
+    def __init__(self, config, project=None, mode='online', queue=None):
         """
         Initialize the Logger class.
         Args:
@@ -62,7 +62,8 @@ class WandbLogger:
         retrieval_mode = config.JointTrainAgent.get('Retrieval', {}).get('enable', False)
         run_name += '_Both' if retrieval_mode == 'Both' else ('_O' if retrieval_mode else '_X')
         # Initialize wandb with the complete name (including run ID will be auto-appended by wandb)
-        self.run = wandb.init(project=project, config=config, mode=mode, name=run_name)
+        wandb_config = {**config, "DramaQueue": queue} if queue else config
+        self.run = wandb.init(project=project, config=wandb_config, mode=mode, name=run_name)
         self.enabled = mode != 'disabled'
         # self.run.name = f"{self.run.name}_{self.run.id}"
         self.tag_step = {}

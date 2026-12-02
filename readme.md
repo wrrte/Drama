@@ -76,6 +76,48 @@ If one wants to change the hyperparmeter there are two ways:
 ### Important parameters:
 Drama supports three different dynamic models: _Transformer_, _Mamba_ and _Mamba-2_. It supports two type of behaviour models: _Actor-critic_ and _PPO_.
 
+### GPU training queue
+
+Activate the `drama` environment and run the commands from the Drama directory. GPU pools are
+`3090`, `A6000`, and `TITAN_RTX` (`titan` also works). TITAN RTX jobs disable Drama's
+BF16 autocast and use the configured model dtypes. The default dtypes are FP32.
+
+```bash
+python enqueue_train.py --gpu-type 3090 --experiment pong-retrieval --games Pong --new-seeds 3 --priority 10
+python enqueue_train.py --gpu-type A6000 --experiment pong-retrieval --games Pong --new-seeds 3 --priority 10
+python enqueue_train.py --gpu-type titan --experiment pong-retrieval --games Pong --new-seeds 3 --priority 10
+bash queue_train.sh 0
+python queue_train.py status --all
+python results/classify_wandb_runs.py --experiment pong-retrieval --offline --excel
+python check_shared_warmup_results.py --gpu-type titan
+```
+
+- Start one worker per physical GPU. Existing `N_train.sh` wrappers start the worker for GPU N.
+  `--once` runs at most one unfinished training branch and `--max-jobs N` bounds the number of jobs.
+  On a host with a sibling STORM-1 checkout, its workers and Drama workers use the same per-GPU lock.
+- Higher numeric priority starts first within each GPU pool. Equal priorities follow enqueue order.
+  Use `python queue_train.py priority JOB_ID VALUE` to reorder a waiting job and
+  `python queue_train.py retry JOB_ID` after a failure.
+- Use `--seeds`, `--game-seeds '{"Pong":[123,124]}'`, or `--new-seeds` to select seeds.
+  Use `--set JointTrainAgent.Retrieval.target 32` for a training override and `--dry-run`
+  to preview the effective config. A named experiment fixes the submitted job set for each pool.
+- With the default `Both` setting, the worker collects or reuses a compatible warmup and
+  runs Retrieval O then X. A retry keeps completed stages and restarts an unfinished branch
+  from its shared warmup. Use `--resume-from PATH` with a single game and seed for an existing
+  compatible Drama warmup.
+- Queue reports are written to `results/experiments/NAME/`. The Excel file includes stage status,
+  W&B run links, and per-seed O/X and HNS comparisons grouped by settings. The warmup checker
+  includes queued runs and legacy `saved_models` using the default 50k warmup and 105k evaluation
+  protocol. Run the W&B classifier without queue-report flags to export legacy runs to CSV.
+- For a legacy text queue, stop its old workers, then run
+  `python queue_train.py migrate --gpu-type A6000 --dry-run` and rerun without `--dry-run`
+  to import it. The importer accepts `python train.py` argument lists and leaves the source file in place.
+
+By default, SQLite and queued checkpoints live under `training_queue/` on each host.
+Set `DRAMA_QUEUE_DIR` to use a different directory. To combine separate hosts in one report,
+pass each accessible queue path with a separate `--queue-dir`. A shared queue directory
+requires working SQLite and file locks on its filesystem and the same mount path on each host.
+
 
 ## Code references
 We've referenced several other projects during the development of this code:

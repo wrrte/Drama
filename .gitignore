@@ -10,3 +10,5 @@ test/
 saved_models/
 backup/
 config.yaml
+training_queue/
+results/experiments/
