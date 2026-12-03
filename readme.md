@@ -90,7 +90,7 @@ bash queue_train.sh 0
 python queue_status.py
 python queue_status.py --all --gpu-type A6000
 python results/classify_wandb_runs.py --experiment pong-retrieval --offline --excel
-python check_shared_warmup_results.py --gpu-type titan
+python check_shared_warmup_results.py --experiment pong-retrieval --gpu-type titan
 ```
 
 - Start one worker per physical GPU. Existing `N_train.sh` wrappers start the worker for GPU N.
@@ -109,9 +109,10 @@ python check_shared_warmup_results.py --gpu-type titan
   from its shared warmup. Use `--resume-from PATH` with a single game and seed for an existing
   compatible Drama warmup.
 - Queue reports are written to `results/experiments/NAME/`. The Excel file includes stage status,
-  W&B run links, and per-seed O/X and HNS comparisons grouped by settings. The warmup checker
-  includes queued runs and legacy `saved_models` using the default 50k warmup and 105k evaluation
-  protocol. Run the W&B classifier without queue-report flags to export legacy runs to CSV.
+  W&B run links, and per-seed O/X and HNS comparisons grouped by settings. The warmup checker uses
+  completed stages recorded in SQLite-backed queues and their 50k warmup and 105k evaluation data.
+  Use `--experiment NAME` to select one experiment. The checker takes the seed counts from the selected
+  jobs unless an allocation workbook is supplied. Pass `--saved-models PATH` to include legacy runs.
 - For a legacy text queue, stop its old workers, then run
   `python queue_train.py migrate --gpu-type A6000 --dry-run` and rerun without `--dry-run`
   to import it. The importer accepts `python train.py` argument lists and leaves the source file in place.

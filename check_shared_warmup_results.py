@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import json
 from math import isfinite
 from pathlib import Path
+import sqlite3
 from statistics import fmean, median
 import sys
 from tempfile import NamedTemporaryFile
@@ -17,7 +18,7 @@ from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 import yaml
 
-from queue_train import GPU_MODELS, gpu_type, queue_directory, read_jobs
+from queue_train import GPU_MODELS, experiment_name, gpu_type, queue_directory, read_jobs, stage_record
 from results.convert_csv_to_excel import REFERENCE_SCORES
 
 
@@ -233,12 +234,13 @@ def inspect_warmup(path, records, local_gpu):
     run_id = path.parent.name
     queue_run = path.parent / "queue_run.json"
     aliases = [path]
+    metadata, step = {}, None
     if queue_run.is_file():
         metadata = read_json(queue_run)
         step = metadata.get("next_step")
         if metadata.get("checkpoint"):
             aliases.append(Path(metadata["checkpoint"]))
-    else:
+    elif records is not None:
         metadata, summary, _ = records.read(run_id)
         step = summary.get("Retrieval/shared_warmup_ended_at_step")
     if step is not None:
@@ -261,7 +263,7 @@ def inspect_warmup(path, records, local_gpu):
     return Warmup(path, run_id, game, seed, recorded_gpu(metadata) or local_gpu, step, status), aliases
 
 
-def inspect_evaluation(path, warmup, resume, records, archive):
+def inspect_evaluation(path, warmup, resume, records=None, archive=None, *, queued_run=None):
     run_id = path.parent.name
     step = resume["next_step"]
     if (type(step) is not int or not WARMUP_STEP <= step < FINAL_STEP
@@ -281,7 +283,7 @@ def inspect_evaluation(path, warmup, resume, records, archive):
         raise ValueError("Training completion marker or final models do not match Drama's final step")
 
     queue_run = path.parent / "queue_run.json"
-    local = read_json(queue_run) if queue_run.is_file() else {}
+    local = queued_run if queued_run is not None else (read_json(queue_run) if queue_run.is_file() else {})
     if local.get("state") == "completed":
         metadata, config, summary = local, local["config"], {}
     else:
@@ -303,7 +305,9 @@ def inspect_evaluation(path, warmup, resume, records, archive):
     if retrieval["enable"] is not enabled:
         raise ValueError("Run config and resume record disagree on retrieval mode")
     final_score = summary.get("evaluate/score")
-    if local.get("state") == "completed" and local.get("eval_return") is not None:
+    if queued_run is not None and local.get("eval_return") is None:
+        raise ValueError("Completed queue stage has no recorded final evaluation score")
+    if queued_run is not None or local.get("state") == "completed" and local.get("eval_return") is not None:
         expected_stage = "retrieval" if enabled else "baseline"
         if local["stage"] != expected_stage or local["run_id"] != run_id or local["next_step"] != FINAL_STEP:
             raise ValueError("Local evaluation record does not match the completed run")
@@ -330,10 +334,9 @@ def inspect_evaluation(path, warmup, resume, records, archive):
     return Evaluation(warmup, run_id, setting, score, source)
 
 
-def collect(saved_models, records, archive, local_gpu, *, queue_roots=()):
+def collect(saved_models, records, archive, local_gpu):
     warmups, aliases, evaluations, issues = [], defaultdict(set), [], []
-    roots = (saved_models, *(directory / "jobs" for directory in queue_roots))
-    for path in sorted({path.resolve() for root in roots for path in root.rglob("shared_warmup")}):
+    for path in sorted({path.resolve() for path in saved_models.rglob("shared_warmup")}):
         if not path.is_dir():
             continue
         try:
@@ -345,7 +348,7 @@ def collect(saved_models, records, archive, local_gpu, *, queue_roots=()):
         for name in paths:
             aliases[name].add(warmup)
 
-    for path in sorted({path.resolve() for root in roots for path in root.rglob("shared_warmup.json")}):
+    for path in sorted({path.resolve() for path in saved_models.rglob("shared_warmup.json")}):
         checkpoint = None
         try:
             resume = read_json(path)
@@ -358,6 +361,63 @@ def collect(saved_models, records, archive, local_gpu, *, queue_roots=()):
         except (*DATA_ERRORS, yaml.YAMLError) as error:
             issues.append(("평가", str(path), str(checkpoint) if checkpoint else None, str(error)))
     return warmups, evaluations, issues
+
+
+def completed_queue_stage(job_dir, job, stage):
+    record = stage_record(job_dir, stage)
+    if record.get("state") != "completed":
+        return None
+    if (record.get("job_id"), record.get("stage"), record.get("gpu_type"), record.get("experiment")) != (
+        job["id"], stage, job["gpu_type"], job.get("experiment")
+    ) or not 0 < record["attempt"] <= job["attempts"]:
+        raise ValueError("Completed stage does not match this queue job")
+    return record
+
+
+def collect_queue_results(jobs):
+    warmups, evaluations, issues = {}, [], []
+    for job in jobs:
+        job_dir = job["directory"] / "jobs" / job["id"]
+        checkpoint = warmup = None
+        if "warmup" in job["stages"]:
+            try:
+                pin = job_dir / "warmup.json"
+                source = read_json(pin) if pin.is_file() else completed_queue_stage(job_dir, job, "warmup")
+                if source:
+                    checkpoint = Path(source["checkpoint"]).resolve()
+                    candidate = warmups.get(checkpoint)
+                    if candidate is None:
+                        candidate, _ = inspect_warmup(checkpoint, None, job["gpu_type"])
+                    if (candidate.game, candidate.seed, candidate.gpu) != (job["game"], job["seed"], job["gpu_type"]):
+                        raise ValueError("Shared warmup does not match this job's game, seed or GPU")
+                    warmup = warmups[checkpoint] = candidate
+            except (*DATA_ERRORS, yaml.YAMLError) as error:
+                issues.append(("warmup", str(job_dir), str(checkpoint) if checkpoint else None, str(error)))
+
+        for stage in job["stages"]:
+            if stage == "warmup":
+                continue
+            path = job_dir / "stages" / f"{stage}.json"
+            try:
+                record = completed_queue_stage(job_dir, job, stage)
+                if record is None:
+                    if job["status"] == "completed":
+                        raise ValueError("Completed job is missing its branch completion record")
+                    continue
+                if warmup is None:
+                    raise ValueError("Completed branch has no verified shared warmup")
+                run_dir = Path(record["run_dir"]).resolve()
+                if not run_dir.is_relative_to((job_dir / "runs").resolve()):
+                    raise ValueError("Run directory is outside this queue job")
+                path = run_dir / "shared_warmup.json"
+                resume = read_json(path)
+                if (Path(resume["checkpoint"]).resolve() != checkpoint
+                        or Path(record["checkpoint"]).resolve() != checkpoint):
+                    raise ValueError("Completed branch did not use this job's shared warmup")
+                evaluations.append(inspect_evaluation(path, warmup, resume, queued_run=record))
+            except (*DATA_ERRORS, yaml.YAMLError) as error:
+                issues.append(("평가", str(path), str(checkpoint) if checkpoint else None, str(error)))
+    return list(warmups.values()), evaluations, issues
 
 
 def make_sheet(book, name, headers):
@@ -404,7 +464,7 @@ def combo_verdict(scores, required, paper, reproduced, tolerance):
 PASS = {"논문 이상", "허용 오차 이내", "재현 성능 이상"}
 
 
-def report(args, references, allocation, warmups, evaluations, issues, queue_rows=()):
+def report(args, references, allocation, warmups, evaluations, issues, queue_rows=(), *, planned_seeds=None):
     book = Workbook()
     book.remove(book.active)
     overview = make_sheet(book, "HNS 요약", (
@@ -446,10 +506,14 @@ def report(args, references, allocation, warmups, evaluations, issues, queue_row
     aggregates = defaultdict(list)
     used = {}
     for game, ref in references.items():
-        assigned_gpu, required = allocation.get(game, (None, ref.count))
-        groups = [assigned_gpu] if allocation else (
-            [args.gpu_type] if args.gpu_type else sorted(observed[game] or {None}, key=lambda gpu: gpu or ""))
-        for gpu in groups:
+        if allocation:
+            groups = [allocation[game]]
+        elif planned_seeds is not None:
+            groups = sorted((gpu, len(seeds)) for gpu, seeds in planned_seeds.get(game, {}).items())
+        else:
+            gpus = [args.gpu_type] if args.gpu_type else sorted(observed[game] or {None}, key=lambda gpu: gpu or "")
+            groups = [(gpu, ref.count) for gpu in gpus]
+        for gpu, required in groups:
             if args.gpu_type and gpu != args.gpu_type:
                 continue
             label = gpu or "미확인"
@@ -463,7 +527,7 @@ def report(args, references, allocation, warmups, evaluations, issues, queue_row
             best = sorted(candidates.values(), key=lambda item: (-item.score, item.warmup.seed))
             worst = sorted(lowest.values())
             selected = best[:required]
-            for count in range(1, min(4, len(best)) + 1):
+            for count in range(1, min(max(4, required), len(best)) + 1):
                 combo = best[:count]
                 append_row(options, (label, game, count, fmean(ref.hns(item.score) for item in combo),
                                      fmean(ref.hns(score) for score in worst[:count]),
@@ -502,23 +566,25 @@ def report(args, references, allocation, warmups, evaluations, issues, queue_row
     for issue in issues:
         append_row(excluded, issue)
     for row in (
-        ("GPU 배정표", str(args.allocation) if allocation else "미지정 · 권장 수는 재현 자료 Games 시트의 N 사용"),
+        ("권장 시드 수", str(args.allocation) if allocation else (
+            "선택된 큐의 GPU·게임별 등록 시드 수" if planned_seeds is not None else "재현 자료 Games 시트의 N")),
+        ("실험", args.experiment or "전체"),
         ("지원 GPU", "3090 · A6000 · TITAN RTX"),
-        ("로컬 warmup", str(args.saved_models)),
+        ("과거 모델 조회 경로", str(args.saved_models) if args.saved_models else None),
         ("GPU 근거", "로컬 큐 기록, W&B GPU 메타데이터 또는 사용자가 지정한 로컬 GPU 유형"),
         ("메타데이터 미기록 시 로컬 GPU", args.local_gpu_type),
         ("warmup 확인", "config.pt와 training_state.pt의 체크포인트 구조 및 50,000스텝 목표 확인"),
         ("평가 조건", "Drama 기본값 · 모델 업데이트 100,000스텝까지 · 105,000스텝 종료 시 10에피소드"),
-        ("평가 연결", "shared_warmup.json의 체크포인트 경로와 run ID, 게임·시드·모드, 학습 완료 표시를 확인"),
+        ("평가 연결", "큐 작업의 완료 단계와 shared warmup 경로, run ID, 게임·시드·모드, 학습 완료 표시를 확인"),
         ("논문 기준", "DramaXS 논문 점수 및 Random/Human · results/convert_csv_to_excel.py의 REFERENCE_SCORES"),
         ("Drama 재현 기준", str(args.reference)),
         ("논문 하방 허용 오차 (HNS)", args.paper_tolerance),
         ("HNS", "(점수 − Random) / (Human − Random)"),
         ("조합 점수", "시드별 최고 HNS를 구한 뒤 상위 시드를 선택 · 시드마다 실제 평가 설정이 다를 수 있음"),
         ("Mean·Median HNS", "권장 수를 채운 게임의 조합 평균 HNS를 게임당 하나씩 집계"),
-        ("아카이브 점수", str(args.runs_csv)),
-        ("W&B 로컬 로그", str(args.wandb_dir)),
-        ("W&B 프로젝트", args.wandb_project),
+        ("아카이브 점수", str(args.runs_csv) if args.saved_models else None),
+        ("W&B 로컬 로그", str(args.wandb_dir) if args.saved_models else None),
+        ("W&B 프로젝트", args.wandb_project if args.saved_models else None),
     ):
         append_row(criteria, row)
 
@@ -533,9 +599,10 @@ def report(args, references, allocation, warmups, evaluations, issues, queue_row
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpu-type", type=gpu_type, help="Report only this GPU (plus unidentified inventory)")
+    parser.add_argument("--experiment", type=experiment_name, help="Report completed stages from one queued experiment")
     parser.add_argument("--allocation", type=Path, help="XLSX with the 게임 배정 sheet and all 26 assigned games")
     parser.add_argument("--reference", type=Path, default=RESULTS / "main_performance_seeds.xlsx")
-    parser.add_argument("--saved-models", type=Path, default=ROOT / "saved_models")
+    parser.add_argument("--saved-models", type=Path, help="Include legacy shared warmups from this directory")
     parser.add_argument("--queue-dir", type=Path, action="append", help="Tracked queue to include. Repeat to merge hosts.")
     parser.add_argument("--wandb-dir", type=Path, default=ROOT / "wandb")
     parser.add_argument("--wandb-project", help="Optionally fetch missing W&B records from ENTITY/PROJECT")
@@ -545,7 +612,7 @@ def main():
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     directories = [path.expanduser().resolve() for path in args.queue_dir or [queue_directory()]]
-    suffix = f"_{args.gpu_type.lower()}" if args.gpu_type else ""
+    suffix = "".join(f"_{item}" for item in (args.experiment, (args.gpu_type or "").lower()) if item)
     output = args.output or RESULTS / f"shared_warmup_selection{suffix}_check.xlsx"
     if (output.suffix.lower() != ".xlsx" or output.resolve() in {
         path.resolve() for path in (args.reference, args.allocation, RESULTS / "drama_results.xlsx") if path
@@ -553,27 +620,48 @@ def main():
         parser.error("Choose a separate .xlsx output path")
     if not isfinite(args.paper_tolerance) or args.paper_tolerance < 0:
         parser.error("--paper-tolerance must be finite and nonnegative")
-    if not args.saved_models.is_dir() and not any((path / "queue.sqlite3").is_file() for path in directories):
+    has_queue = any((path / "queue.sqlite3").is_file() for path in directories)
+    if args.experiment and args.saved_models:
+        parser.error("Choose a queued experiment or include legacy saved models")
+    if not has_queue and args.saved_models is None:
+        if args.experiment or args.queue_dir:
+            parser.error(f"Queue database not found in {', '.join(map(str, directories))}")
+        args.saved_models = ROOT / "saved_models"
+    if args.saved_models and not args.saved_models.is_dir():
         parser.error(f"Model directory does not exist: {args.saved_models}")
     if args.wandb_project and len(args.wandb_project.split("/")) != 2:
         parser.error("--wandb-project expects ENTITY/PROJECT")
     try:
         references = load_references(args.reference)
         allocation = load_allocation(args.allocation, references)
-        records = RunRecords(args.wandb_dir, args.wandb_project)
-        archived = load_run_scores(args.runs_csv)
-        warmups, evaluations, issues = collect(args.saved_models, records, archived, args.local_gpu_type,
-                                               queue_roots=directories)
         from results.queue_report import collect as collect_queue
 
         jobs = {}
         for directory in directories:
             for job in read_jobs(directory):
-                if not args.gpu_type or args.gpu_type == job["gpu_type"]:
-                    if job["id"] not in jobs or jobs[job["id"]]["attempts"] < job["attempts"]:
-                        jobs[job["id"]] = dict(job, directory=directory)
+                if args.gpu_type and args.gpu_type != job["gpu_type"]:
+                    continue
+                if args.experiment and args.experiment != job.get("experiment"):
+                    continue
+                if job["id"] not in jobs or jobs[job["id"]]["attempts"] < job["attempts"]:
+                    jobs[job["id"]] = dict(job, directory=directory)
+        if args.experiment and not jobs:
+            parser.error(f"No queue jobs match experiment {args.experiment!r}")
+        warmups, evaluations, issues = collect_queue_results(jobs.values())
+        planned_seeds = None
+        if args.saved_models:
+            records = RunRecords(args.wandb_dir, args.wandb_project)
+            archived = load_run_scores(args.runs_csv)
+            legacy = collect(args.saved_models, records, archived, args.local_gpu_type)
+            warmups = list(dict.fromkeys([*warmups, *legacy[0]]))
+            evaluations = list(dict.fromkeys([*evaluations, *legacy[1]]))
+            issues.extend(legacy[2])
+        else:
+            planned_seeds = defaultdict(lambda: defaultdict(set))
+            for job in jobs.values():
+                planned_seeds[job["game"]][job["gpu_type"]].add(job["seed"])
         queue_rows = collect_queue(jobs.values(), offline=True, entity="", project="")
-        book = report(args, references, allocation, warmups, evaluations, issues, queue_rows)
+        book = report(args, references, allocation, warmups, evaluations, issues, queue_rows, planned_seeds=planned_seeds)
         output.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(dir=output.parent, suffix=".xlsx", delete=False) as stream:
             temporary = Path(stream.name)
@@ -582,7 +670,7 @@ def main():
             temporary.replace(output)
         finally:
             temporary.unlink(missing_ok=True)
-    except (*DATA_ERRORS, yaml.YAMLError) as error:
+    except (*DATA_ERRORS, sqlite3.Error, yaml.YAMLError) as error:
         parser.exit(1, f"Cannot create Drama warmup workbook: {error}\n")
     print(f"{len(warmups)} local warmups, {len(evaluations)} linked evaluations, {len(issues)} items to check")
     print(f"Excel: {output}")
