@@ -1,0 +1,185 @@
+{
+  "gpu_type": "A6000",
+  "game_seeds": [
+    {
+      "game": "Assault",
+      "seed": 1000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Assault",
+      "seed": 1000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "BankHeist",
+      "seed": 1000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "BankHeist",
+      "seed": 1000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "BattleZone",
+      "seed": 1000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "BattleZone",
+      "seed": 1000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Boxing",
+      "seed": 1000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Boxing",
+      "seed": 1000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Breakout",
+      "seed": 1000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Breakout",
+      "seed": 1000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "ChopperCommand",
+      "seed": 1000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "ChopperCommand",
+      "seed": 1000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "CrazyClimber",
+      "seed": 1000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "CrazyClimber",
+      "seed": 1000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Freeway",
+      "seed": 1000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Freeway",
+      "seed": 1000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Gopher",
+      "seed": 1000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Gopher",
+      "seed": 1000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Krull",
+      "seed": 1000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Krull",
+      "seed": 1000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "KungFuMaster",
+      "seed": 1000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "KungFuMaster",
+      "seed": 1000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "MsPacman",
+      "seed": 1000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "MsPacman",
+      "seed": 1000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Pong",
+      "seed": 1000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Pong",
+      "seed": 1000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Qbert",
+      "seed": 1000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Qbert",
+      "seed": 1000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "UpNDown",
+      "seed": 1000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "UpNDown",
+      "seed": 1000001,
+      "enabled": true,
+      "warmups": []
+    }
+  ]
+}

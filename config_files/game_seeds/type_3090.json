@@ -1,0 +1,137 @@
+{
+  "gpu_type": "3090",
+  "game_seeds": [
+    {
+      "game": "Alien",
+      "seed": 2000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Alien",
+      "seed": 2000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Amidar",
+      "seed": 2000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Amidar",
+      "seed": 2000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Asterix",
+      "seed": 2000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Asterix",
+      "seed": 2000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "DemonAttack",
+      "seed": 2000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "DemonAttack",
+      "seed": 2000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Frostbite",
+      "seed": 2000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Frostbite",
+      "seed": 2000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Hero",
+      "seed": 2000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Hero",
+      "seed": 2000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Jamesbond",
+      "seed": 2000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Jamesbond",
+      "seed": 2000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Kangaroo",
+      "seed": 2000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Kangaroo",
+      "seed": 2000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "PrivateEye",
+      "seed": 2000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "PrivateEye",
+      "seed": 2000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "RoadRunner",
+      "seed": 2000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "RoadRunner",
+      "seed": 2000001,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Seaquest",
+      "seed": 2000000,
+      "enabled": true,
+      "warmups": []
+    },
+    {
+      "game": "Seaquest",
+      "seed": 2000001,
+      "enabled": true,
+      "warmups": []
+    }
+  ]
+}
