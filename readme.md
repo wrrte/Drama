@@ -87,7 +87,8 @@ python enqueue_train.py --gpu-type 3090 --experiment pong-retrieval --games Pong
 python enqueue_train.py --gpu-type A6000 --experiment pong-retrieval --games Pong --new-seeds 3 --priority 10
 python enqueue_train.py --gpu-type titan --experiment pong-retrieval --games Pong --new-seeds 3 --priority 10
 bash queue_train.sh 0
-python queue_train.py status --all
+python queue_status.py
+python queue_status.py --all --gpu-type A6000
 python results/classify_wandb_runs.py --experiment pong-retrieval --offline --excel
 python check_shared_warmup_results.py --gpu-type titan
 ```
@@ -98,6 +99,8 @@ python check_shared_warmup_results.py --gpu-type titan
 - Higher numeric priority starts first within each GPU pool. Equal priorities follow enqueue order.
   Use `python queue_train.py priority JOB_ID VALUE` to reorder a waiting job and
   `python queue_train.py retry JOB_ID` after a failure.
+- `queue_status.py` shows running and pending jobs for the GPU models on the current host.
+  Use `--all` to include completed and failed jobs, and repeat `--gpu-type` to select multiple pools.
 - Use `--seeds`, `--game-seeds '{"Pong":[123,124]}'`, or `--new-seeds` to select seeds.
   Use `--set JointTrainAgent.Retrieval.target 32` for a training override and `--dry-run`
   to preview the effective config. A named experiment fixes the submitted job set for each pool.
