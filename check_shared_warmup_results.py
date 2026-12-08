@@ -24,11 +24,13 @@ from results.convert_csv_to_excel import REFERENCE_SCORES
 
 ROOT = Path(__file__).resolve().parent
 RESULTS = ROOT / "results"
+ATARI_PERFORMANCE = ROOT / "atari_performance.csv"
 WARMUP_STEP = 50_000
 FINAL_STEP = 105_000
 FREEZE_STEP = 100_000
 EVAL_EPISODES = 10
 SEED_COUNTS = (2, 3, 4)
+FOLLOWUP_SUFFIX = "-followup"
 DATA_ERRORS = (OSError, ValueError, KeyError, TypeError, BadZipFile)
 
 
@@ -37,8 +39,6 @@ class Reference:
     random: float
     human: float
     paper: float
-    reproduced: float
-    count: int
 
     def hns(self, score):
         return (score - self.random) / (self.human - self.random)
@@ -80,27 +80,35 @@ def read_json(path):
     return data
 
 
-def load_references(path):
+def load_references():
+    with ATARI_PERFORMANCE.open(newline="", encoding="utf-8") as stream:
+        benchmarks = {row["Task"]: row for row in csv.DictReader(stream)}
+    return {
+        game: Reference(finite_number(benchmarks["Random"][game]), finite_number(benchmarks["Human"][game]), paper)
+        for game, (_, _, paper) in REFERENCE_SCORES.items()
+    }
+
+
+def load_legacy_seed_counts(path):
     with path.open("rb") as stream:
         book = load_workbook(stream, read_only=True, data_only=True)
         try:
             rows = book["Games"].values
             header = next(rows, ())
-            indices = [header.index(name) for name in ("Game", "N", "DRAMA reproduced")]
-            references = {}
+            game_index, count_index = header.index("Game"), header.index("N")
+            counts = {}
             for row in rows:
-                game, count, reproduced = (row[i] for i in indices)
-                if all(value is None for value in (game, count, reproduced)):
+                game, count = row[game_index], row[count_index]
+                if game is None and count is None:
                     continue
-                if game not in REFERENCE_SCORES or game in references or count not in SEED_COUNTS:
-                    raise ValueError(f"Invalid Drama reference row: {game!r}, seed count {count!r}")
-                random, human, paper = REFERENCE_SCORES[game]
-                references[game] = Reference(random, human, paper, finite_number(reproduced), int(count))
+                if game not in REFERENCE_SCORES or game in counts or count not in SEED_COUNTS:
+                    raise ValueError(f"Invalid Drama seed count: {game!r}, {count!r}")
+                counts[game] = int(count)
         finally:
             book.close()
-    if set(references) != set(REFERENCE_SCORES):
-        raise ValueError("The Drama reference workbook must cover the 26 Atari games")
-    return references
+    if set(counts) != set(REFERENCE_SCORES):
+        raise ValueError("The Drama seed count workbook must cover the 26 Atari games")
+    return counts
 
 
 def load_allocation(path, references):
@@ -420,6 +428,23 @@ def collect_queue_results(jobs):
     return list(warmups.values()), evaluations, issues
 
 
+def queue_seed_counts(jobs):
+    seeds_by_group = defaultdict(lambda: defaultdict(set))
+    for job in jobs:
+        seeds_by_group[job["game"], job["gpu_type"]][job.get("experiment")].add(job["seed"])
+
+    counts = defaultdict(dict)
+    for (game, gpu), by_experiment in seeds_by_group.items():
+        required_seeds = set()
+        for experiment, seeds in by_experiment.items():
+            if (experiment and experiment.endswith(FOLLOWUP_SUFFIX)
+                    and experiment.removesuffix(FOLLOWUP_SUFFIX) in by_experiment):
+                continue
+            required_seeds.update(seeds)
+        counts[game][gpu] = len(required_seeds)
+    return counts
+
+
 def make_sheet(book, name, headers):
     sheet = book.create_sheet(name)
     sheet.append(headers)
@@ -446,7 +471,7 @@ def setting_name(setting):
     return f"{backbone}/{policy} · {method}"
 
 
-def combo_verdict(scores, required, paper, reproduced, tolerance):
+def combo_verdict(scores, required, paper, tolerance):
     if not scores:
         return "조합 자료 부족"
     if len(scores) < required:
@@ -456,22 +481,21 @@ def combo_verdict(scores, required, paper, reproduced, tolerance):
         return "논문 이상"
     if mean >= paper - tolerance:
         return "허용 오차 이내"
-    if mean >= reproduced:
-        return "재현 성능 이상"
     return "미충족"
 
 
-PASS = {"논문 이상", "허용 오차 이내", "재현 성능 이상"}
+PASS = {"논문 이상", "허용 오차 이내"}
 
 
-def report(args, references, allocation, warmups, evaluations, issues, queue_rows=(), *, planned_seeds=None):
+def report(args, references, allocation, warmups, evaluations, issues, queue_rows=(), *,
+           queued_seed_counts=None, legacy_seed_counts=None):
     book = Workbook()
     book.remove(book.active)
     overview = make_sheet(book, "HNS 요약", (
         "GPU", "보고 게임 수", "권장 시드 수 충족", "성능 충족", "Mean HNS", "Median HNS"))
     summary = make_sheet(book, "게임별 추천", (
         "GPU", "게임", "권장 시드 수", "로컬 warmup 시드 수", "평가 시드 수", "조합 시드 수",
-        "조합 평균 HNS", "논문 HNS", "Drama 재현 HNS", "차이 (평균 − 논문)", "판정", "설정 범위", "선택 시드"))
+        "조합 평균 HNS", "논문 HNS", "논문 허용 하한 HNS", "차이 (평균 − 논문)", "판정", "설정 범위", "선택 시드"))
     options = make_sheet(book, "시드 수별 조합", (
         "GPU", "게임", "시드 수", "최고 평균 HNS", "가능한 평균 최저", "설정 범위", "선택 시드"))
     detail = make_sheet(book, "조합 체크포인트", (
@@ -508,11 +532,11 @@ def report(args, references, allocation, warmups, evaluations, issues, queue_row
     for game, ref in references.items():
         if allocation:
             groups = [allocation[game]]
-        elif planned_seeds is not None:
-            groups = sorted((gpu, len(seeds)) for gpu, seeds in planned_seeds.get(game, {}).items())
+        elif queued_seed_counts is not None:
+            groups = sorted(queued_seed_counts.get(game, {}).items())
         else:
             gpus = [args.gpu_type] if args.gpu_type else sorted(observed[game] or {None}, key=lambda gpu: gpu or "")
-            groups = [(gpu, ref.count) for gpu in gpus]
+            groups = [(gpu, legacy_seed_counts[game]) for gpu in gpus]
         for gpu, required in groups:
             if args.gpu_type and gpu != args.gpu_type:
                 continue
@@ -539,15 +563,15 @@ def report(args, references, allocation, warmups, evaluations, issues, queue_row
 
             hns = [ref.hns(item.score) for item in selected]
             mean = fmean(hns) if hns else None
-            paper, reproduced = ref.hns(ref.paper), ref.hns(ref.reproduced)
-            verdict = combo_verdict(hns, required, paper, reproduced, args.paper_tolerance)
+            paper = ref.hns(ref.paper)
+            verdict = combo_verdict(hns, required, paper, args.paper_tolerance)
             passed = verdict in PASS and gpu in GPU_MODELS
             if verdict in PASS and not passed:
                 verdict = "GPU 미확인 · " + verdict if gpu is None else "배정 대상 외 · " + verdict
             full_count = len(selected) == required
             aggregates[label].append((full_count, passed, mean))
             append_row(summary, (label, game, required, len(local_seeds[gpu, game]), len(best), len(hns),
-                                 mean, paper, reproduced, mean - paper if hns else None, verdict,
+                                 mean, paper, paper - args.paper_tolerance, mean - paper if hns else None, verdict,
                                  ("동일 설정" if len({item.setting for item in selected}) == 1 else "설정 혼합")
                                  if selected else None, ", ".join(str(item.warmup.seed) for item in selected) or None))
             for item in selected:
@@ -565,10 +589,12 @@ def report(args, references, allocation, warmups, evaluations, issues, queue_row
                                max(hns) if hns else None, used.get(item.path), item.branches, item.run_id, str(item.path)))
     for issue in issues:
         append_row(excluded, issue)
+    experiments = sorted({row["Experiment"] for row in queue_rows if row["Experiment"]})
     for row in (
         ("권장 시드 수", str(args.allocation) if allocation else (
-            "선택된 큐의 GPU·게임별 등록 시드 수" if planned_seeds is not None else "재현 자료 Games 시트의 N")),
-        ("실험", args.experiment or "전체"),
+            "GPU·게임별 등록 시드 수 · 원 실험과 함께 조회한 -followup은 평가 후보로만 포함"
+            if queued_seed_counts is not None else f"{args.reference}의 Games 시트 N")),
+        ("실험", ", ".join(experiments) if args.experiment else "전체"),
         ("지원 GPU", "3090 · A6000 · TITAN RTX"),
         ("과거 모델 조회 경로", str(args.saved_models) if args.saved_models else None),
         ("GPU 근거", "로컬 큐 기록, W&B GPU 메타데이터 또는 사용자가 지정한 로컬 GPU 유형"),
@@ -576,8 +602,7 @@ def report(args, references, allocation, warmups, evaluations, issues, queue_row
         ("warmup 확인", "config.pt와 training_state.pt의 체크포인트 구조 및 50,000스텝 목표 확인"),
         ("평가 조건", "Drama 기본값 · 모델 업데이트 100,000스텝까지 · 105,000스텝 종료 시 10에피소드"),
         ("평가 연결", "큐 작업의 완료 단계와 shared warmup 경로, run ID, 게임·시드·모드, 학습 완료 표시를 확인"),
-        ("논문 기준", "DramaXS 논문 점수 및 Random/Human · results/convert_csv_to_excel.py의 REFERENCE_SCORES"),
-        ("Drama 재현 기준", str(args.reference)),
+        ("논문 기준", "Drama 논문 표 1의 DramaXS 원점수 및 Random/Human · REFERENCE_SCORES와 atari_performance.csv"),
         ("논문 하방 허용 오차 (HNS)", args.paper_tolerance),
         ("HNS", "(점수 − Random) / (Human − Random)"),
         ("조합 점수", "시드별 최고 HNS를 구한 뒤 상위 시드를 선택 · 시드마다 실제 평가 설정이 다를 수 있음"),
@@ -599,16 +624,18 @@ def report(args, references, allocation, warmups, evaluations, issues, queue_row
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpu-type", type=gpu_type, help="Report only this GPU (plus unidentified inventory)")
-    parser.add_argument("--experiment", type=experiment_name, help="Report completed stages from one queued experiment")
+    parser.add_argument("--experiment", type=experiment_name, help="Report a queued experiment and its NAME-followup jobs")
     parser.add_argument("--allocation", type=Path, help="XLSX with the 게임 배정 sheet and all 26 assigned games")
-    parser.add_argument("--reference", type=Path, default=RESULTS / "main_performance_seeds.xlsx")
+    parser.add_argument("--reference", type=Path, default=RESULTS / "main_performance_seeds.xlsx",
+                        help="Read legacy seed counts from the Games sheet when no allocation is supplied")
     parser.add_argument("--saved-models", type=Path, help="Include legacy shared warmups from this directory")
     parser.add_argument("--queue-dir", type=Path, action="append", help="Tracked queue to include. Repeat to merge hosts.")
     parser.add_argument("--wandb-dir", type=Path, default=ROOT / "wandb")
     parser.add_argument("--wandb-project", help="Optionally fetch missing W&B records from ENTITY/PROJECT")
     parser.add_argument("--runs-csv", type=Path, default=RESULTS / "drama_wandb_runs.csv")
     parser.add_argument("--local-gpu-type", type=gpu_type, help="GPU for legacy warmups without metadata")
-    parser.add_argument("--paper-tolerance", type=float, default=0.05)
+    parser.add_argument("--paper-tolerance", type=float, default=0.05,
+                        help="Allowed HNS shortfall from the DramaXS paper score (default: %(default)s)")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     directories = [path.expanduser().resolve() for path in args.queue_dir or [queue_directory()]]
@@ -632,24 +659,32 @@ def main():
     if args.wandb_project and len(args.wandb_project.split("/")) != 2:
         parser.error("--wandb-project expects ENTITY/PROJECT")
     try:
-        references = load_references(args.reference)
+        references = load_references()
         allocation = load_allocation(args.allocation, references)
         from results.queue_report import collect as collect_queue
 
+        experiments = set()
+        if args.experiment:
+            experiments.add(args.experiment)
+            if not args.experiment.endswith(FOLLOWUP_SUFFIX):
+                experiments.add(args.experiment + FOLLOWUP_SUFFIX)
         jobs = {}
         for directory in directories:
             for job in read_jobs(directory):
                 if args.gpu_type and args.gpu_type != job["gpu_type"]:
                     continue
-                if args.experiment and args.experiment != job.get("experiment"):
+                if experiments and job.get("experiment") not in experiments:
                     continue
                 if job["id"] not in jobs or jobs[job["id"]]["attempts"] < job["attempts"]:
                     jobs[job["id"]] = dict(job, directory=directory)
         if args.experiment and not jobs:
             parser.error(f"No queue jobs match experiment {args.experiment!r}")
         warmups, evaluations, issues = collect_queue_results(jobs.values())
-        planned_seeds = None
+        queued_seed_counts = None
+        legacy_seed_counts = None
         if args.saved_models:
+            if not allocation:
+                legacy_seed_counts = load_legacy_seed_counts(args.reference)
             records = RunRecords(args.wandb_dir, args.wandb_project)
             archived = load_run_scores(args.runs_csv)
             legacy = collect(args.saved_models, records, archived, args.local_gpu_type)
@@ -657,11 +692,10 @@ def main():
             evaluations = list(dict.fromkeys([*evaluations, *legacy[1]]))
             issues.extend(legacy[2])
         else:
-            planned_seeds = defaultdict(lambda: defaultdict(set))
-            for job in jobs.values():
-                planned_seeds[job["game"]][job["gpu_type"]].add(job["seed"])
+            queued_seed_counts = queue_seed_counts(jobs.values())
         queue_rows = collect_queue(jobs.values(), offline=True, entity="", project="")
-        book = report(args, references, allocation, warmups, evaluations, issues, queue_rows, planned_seeds=planned_seeds)
+        book = report(args, references, allocation, warmups, evaluations, issues, queue_rows,
+                      queued_seed_counts=queued_seed_counts, legacy_seed_counts=legacy_seed_counts)
         output.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(dir=output.parent, suffix=".xlsx", delete=False) as stream:
             temporary = Path(stream.name)

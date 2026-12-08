@@ -111,8 +111,9 @@ python check_shared_warmup_results.py --experiment pong-retrieval --gpu-type tit
 - Queue reports are written to `results/experiments/NAME/`. The Excel file includes stage status,
   W&B run links, and per-seed O/X and HNS comparisons grouped by settings. The warmup checker uses
   completed stages recorded in SQLite-backed queues and their 50k warmup and 105k evaluation data.
-  Use `--experiment NAME` to select one experiment. The checker takes the seed counts from the selected
-  jobs unless an allocation workbook is supplied. Pass `--saved-models PATH` to include legacy runs.
+  Use `--experiment NAME` to include that experiment and `NAME-followup`. Follow-up scores enter
+  the seed selection for each game and GPU while the original jobs set the required seed count.
+  An allocation workbook can set the required counts. Pass `--saved-models PATH` to include legacy runs.
 - For a legacy text queue, stop its old workers, then run
   `python queue_train.py migrate --gpu-type A6000 --dry-run` and rerun without `--dry-run`
   to import it. The importer accepts `python train.py` argument lists and leaves the source file in place.

@@ -3,6 +3,7 @@ os.environ["MUJOCO_GL"] = "osmesa"
 os.environ["PYOPENGL_PLATFORM"] = "osmesa"
 import gymnasium
 import argparse
+import json
 import numpy as np
 from einops import rearrange
 import torch
@@ -549,7 +550,7 @@ def parse_args_and_update_config(config, prefix='', argv=None, parents=()):
 def parse_training_args(config, argv=None):
     """Load a saved run's configuration before applying explicit CLI overrides."""
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument('--config_path', type=Path, help='Load training settings from this YAML file')
+    parser.add_argument('--config_path', type=Path, help='Load training settings from this YAML or JSON file')
     resume = parser.add_mutually_exclusive_group()
     resume.add_argument('--resume_from', help='Resume a Drama shared_warmup checkpoint directory')
     resume.add_argument('--branch_checkpoint', help=argparse.SUPPRESS)
@@ -563,7 +564,10 @@ def parse_training_args(config, argv=None):
     args.resume_from = args.resume_from or args.branch_checkpoint
     if args.config_path:
         with args.config_path.open(encoding="utf-8") as stream:
-            config = yaml.safe_load(stream)
+            if args.config_path.suffix.lower() == '.json':
+                config = json.load(stream)
+            else:
+                config = yaml.safe_load(stream)
     if args.resume_from:
         args.resume_from = str(Path(args.resume_from).expanduser().resolve())
         if not args.config_path:
