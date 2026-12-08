@@ -63,7 +63,7 @@ def warmup_key(model, config):
         if "dtype" in model_settings:
             model_settings["dtype"] = str(model_settings["dtype"]).removeprefix("torch.")
     retrieval = config["JointTrainAgent"]["Retrieval"]
-    for key in ("enable", "save_warmup", "target", "anchor_weight", "batch_size_reduction"):
+    for key in ("enable", "save_warmup", "target", "anchor_weight", "batch_size_reduction", "hash_method"):
         retrieval.pop(key, None)
     return fingerprint({"version": 1, "gpu_type": model, "config": config})
 

@@ -51,6 +51,7 @@ JointTrainAgent:
     hash_bits: 10
     hash_sample_mode: "probs"
     use_pca: True
+    hash_method: pca  # pca or pca_itq (50 ITQ iterations per rebuild)
     max_pca_samples: 100000
     warmup_steps: 50000 # Both/save_warmup split at the first episode boundary at/after this step; -1 enables dynamic warmup
     min_warmup_steps: 5000

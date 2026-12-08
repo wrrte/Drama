@@ -32,7 +32,8 @@ from queue_train import write_json
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from retrieval import RetrievalContextManager
 from training_branches import (parse_retrieval_mode, capture_rng_state,
-                               restore_rng_state, launch_training_branches, save_final_models)
+                               restore_rng_state, launch_training_branches, save_final_models,
+                               rebuild_retrieval_for_resume)
 from training_checkpoint import save_branch_checkpoint, load_branch_checkpoint
 
 
@@ -253,10 +254,17 @@ def joint_train_world_model_agent(config, logdir,
         device=world_model.device)
     if disabled_rng is not None:
         restore_rng_state(disabled_rng)
-    if "retrieval" in state:
-        retrieval_manager.load_state_dict(state["retrieval"])
-    last_rebuild_step = state.get("last_rebuild_step", -retrieval_config.get("global_rebuild_cooldown", 2000))
     hash_built = state.get("hash_built", False)
+    resume_hash_changed = False
+    if "retrieval" in state:
+        stored = state["retrieval"]
+        compatible = retrieval_manager.hash_method_matches(stored)
+        if hash_built and retrieval_manager.use_pca and stored.get("hash_mean") is None:
+            compatible = False
+        retrieval_manager.load_state_dict(stored, restore_hash=compatible)
+        resume_hash_changed = retrieval_manager.enabled and not compatible
+        hash_built = hash_built and compatible
+    last_rebuild_step = state.get("last_rebuild_step", -retrieval_config.get("global_rebuild_cooldown", 2000))
     if resume_rng is not None:
         restore_rng_state(resume_rng)
 
@@ -271,11 +279,12 @@ def joint_train_world_model_agent(config, logdir,
             is_retrieval_warmup = True
         if (retrieval_manager.enabled and not is_retrieval_warmup and not hash_built and replay_buffer.ready()
                 and queue_stage != "warmup"):
-            world_model.eval()
-            retrieval_manager.rebuild_all_hash_buckets(replay_buffer, world_model, chunk_size=1024)
-            hash_built = True
-            last_rebuild_step = total_steps
-            logger.log("Retrieval/warmup_ended_at_step", total_steps, global_step=total_steps)
+            hash_built = rebuild_retrieval_for_resume(retrieval_manager, replay_buffer, world_model,
+                                                      preserve_rng=resume_hash_changed)
+            if hash_built:
+                resume_hash_changed = False
+                last_rebuild_step = total_steps
+                logger.log("Retrieval/warmup_ended_at_step", total_steps, global_step=total_steps)
         if shared_warmup and not is_retrieval_warmup and at_episode_boundary:
             # The final transition and its training updates are complete. Zero
             # warmup can branch before the first action without inventing a boundary.
@@ -393,7 +402,8 @@ def joint_train_world_model_agent(config, logdir,
                 imagine_batch_length=config.JointTrainAgent.ImagineBatchLength,
                 log_video=log_video,
                 logger=logger,
-                global_step=total_steps, retrieval_manager=retrieval_manager, is_warmup=is_retrieval_warmup,
+                global_step=total_steps, retrieval_manager=retrieval_manager,
+                is_warmup=is_retrieval_warmup or resume_hash_changed,
             )
 
             agent.update(
@@ -408,7 +418,7 @@ def joint_train_world_model_agent(config, logdir,
                 logger=logger,
                 global_step=total_steps, weights=batch_weights,
             )
-            if retrieval_manager.enabled and not is_retrieval_warmup:
+            if retrieval_manager.enabled and not is_retrieval_warmup and not resume_hash_changed:
                 rebuild = (retrieval_config.get("global_rebuild_enable", True)
                            and lazy_hit_rate < retrieval_config.get("global_rebuild_threshold", 0.06)
                            and total_steps - last_rebuild_step >= retrieval_config.get("global_rebuild_cooldown", 2000))
@@ -562,6 +572,7 @@ def parse_training_args(config, argv=None):
     elif args.branch_mode is not None:
         raise ValueError('--branch_mode requires --branch_checkpoint')
     args.resume_from = args.resume_from or args.branch_checkpoint
+    default_hash_method = config["JointTrainAgent"].get("Retrieval", {}).get("hash_method", "pca")
     if args.config_path:
         with args.config_path.open(encoding="utf-8") as stream:
             if args.config_path.suffix.lower() == '.json':
@@ -572,6 +583,7 @@ def parse_training_args(config, argv=None):
         args.resume_from = str(Path(args.resume_from).expanduser().resolve())
         if not args.config_path:
             config = torch.load(Path(args.resume_from) / 'config.pt', map_location='cpu', weights_only=False)
+            config['JointTrainAgent'].setdefault('Retrieval', {})['hash_method'] = default_hash_method
             for suffix in ('_Both', '_Shared', '_O', '_X'):
                 if config['n'].endswith(suffix):
                     config['n'] = config['n'][:-len(suffix)]
@@ -580,6 +592,7 @@ def parse_training_args(config, argv=None):
     retrieval_config = config['JointTrainAgent'].setdefault('Retrieval', {})
     retrieval_config.setdefault('enable', False)
     retrieval_config.setdefault('save_warmup', False)
+    retrieval_config.setdefault('hash_method', 'pca')
     config = parse_args_and_update_config(config, argv=config_args, parents=(parser,))
     retrieval_config = config['JointTrainAgent']['Retrieval']
     if args.resume_from:
@@ -604,8 +617,9 @@ def parse_training_args(config, argv=None):
     return config, args
 
 
-def launch_warmup_branches(checkpoint_dir, mode):
-    command = [sys.executable, str(Path(__file__).resolve()), '--branch_checkpoint', checkpoint_dir]
+def launch_warmup_branches(checkpoint_dir, mode, hash_method):
+    command = [sys.executable, str(Path(__file__).resolve()), '--branch_checkpoint', checkpoint_dir,
+               '--JointTrainAgent.Retrieval.hash_method', hash_method]
     if mode == 'Both':
         launch_training_branches(checkpoint_dir, command + ['--branch_mode', 'True'],
                                  command + ['--branch_mode', 'False'])
@@ -745,4 +759,4 @@ if __name__ == "__main__":
         record_queue_run(job_dir, logdir, record)
     logger.close()
     if checkpoint_dir and not queue:
-        launch_warmup_branches(checkpoint_dir, mode)
+        launch_warmup_branches(checkpoint_dir, mode, config.JointTrainAgent.Retrieval.hash_method)
