@@ -29,7 +29,8 @@ WARMUP_STEP = 50_000
 FINAL_STEP = 105_000
 FREEZE_STEP = 100_000
 EVAL_EPISODES = 10
-SEED_COUNTS = (2, 3, 4)
+RECOMMENDED_SEEDS = 5
+MIN_VERDICT_SEEDS = 2
 FOLLOWUP_SUFFIX = "-followup"
 DATA_ERRORS = (OSError, ValueError, KeyError, TypeError, BadZipFile)
 
@@ -89,45 +90,22 @@ def load_references():
     }
 
 
-def load_legacy_seed_counts(path):
-    with path.open("rb") as stream:
-        book = load_workbook(stream, read_only=True, data_only=True)
-        try:
-            rows = book["Games"].values
-            header = next(rows, ())
-            game_index, count_index = header.index("Game"), header.index("N")
-            counts = {}
-            for row in rows:
-                game, count = row[game_index], row[count_index]
-                if game is None and count is None:
-                    continue
-                if game not in REFERENCE_SCORES or game in counts or count not in SEED_COUNTS:
-                    raise ValueError(f"Invalid Drama seed count: {game!r}, {count!r}")
-                counts[game] = int(count)
-        finally:
-            book.close()
-    if set(counts) != set(REFERENCE_SCORES):
-        raise ValueError("The Drama seed count workbook must cover the 26 Atari games")
-    return counts
-
-
 def load_allocation(path, references):
     if path is None:
         return {}
     book = load_workbook(path, read_only=True, data_only=True)
     try:
-        rows = book["게임 배정"].iter_rows(max_col=3, values_only=True)
-        if next(rows, ()) != ("GPU", "게임", "권장 시드 수"):
-            raise ValueError("Expected GPU, 게임, 권장 시드 수 in the 게임 배정 sheet")
+        rows = book["게임 배정"].iter_rows(max_col=2, values_only=True)
+        if next(rows, ()) != ("GPU", "게임"):
+            raise ValueError("Expected GPU and 게임 in the 게임 배정 sheet")
         allocation = {}
-        for gpu, game, count in rows:
-            if (gpu, game, count) == (None, None, None):
+        for gpu, game in rows:
+            if gpu is None and game is None:
                 continue
             gpu = gpu_model(gpu)
-            if (gpu not in GPU_MODELS or game not in references or game in allocation
-                    or type(count) is not int or count not in SEED_COUNTS):
-                raise ValueError(f"Invalid allocation row: {gpu!r}, {game!r}, {count!r}")
-            allocation[game] = (gpu, count)
+            if gpu not in GPU_MODELS or game not in references or game in allocation:
+                raise ValueError(f"Invalid allocation row: {gpu!r}, {game!r}")
+            allocation[game] = gpu
     finally:
         book.close()
     if set(allocation) != set(references):
@@ -428,23 +406,6 @@ def collect_queue_results(jobs):
     return list(warmups.values()), evaluations, issues
 
 
-def queue_seed_counts(jobs):
-    seeds_by_group = defaultdict(lambda: defaultdict(set))
-    for job in jobs:
-        seeds_by_group[job["game"], job["gpu_type"]][job.get("experiment")].add(job["seed"])
-
-    counts = defaultdict(dict)
-    for (game, gpu), by_experiment in seeds_by_group.items():
-        required_seeds = set()
-        for experiment, seeds in by_experiment.items():
-            if (experiment and experiment.endswith(FOLLOWUP_SUFFIX)
-                    and experiment.removesuffix(FOLLOWUP_SUFFIX) in by_experiment):
-                continue
-            required_seeds.update(seeds)
-        counts[game][gpu] = len(required_seeds)
-    return counts
-
-
 def make_sheet(book, name, headers):
     sheet = book.create_sheet(name)
     sheet.append(headers)
@@ -471,11 +432,11 @@ def setting_name(setting):
     return f"{backbone}/{policy} · {method}"
 
 
-def combo_verdict(scores, required, paper, tolerance):
+def combo_verdict(scores, paper, tolerance):
     if not scores:
         return "조합 자료 부족"
-    if len(scores) < required:
-        return "권장 시드 수 미달"
+    if len(scores) < MIN_VERDICT_SEEDS:
+        return f"판정 보류 · 시드 {MIN_VERDICT_SEEDS}개 미만"
     mean = fmean(scores)
     if mean >= paper:
         return "논문 이상"
@@ -487,8 +448,7 @@ def combo_verdict(scores, required, paper, tolerance):
 PASS = {"논문 이상", "허용 오차 이내"}
 
 
-def report(args, references, allocation, warmups, evaluations, issues, queue_rows=(), *,
-           queued_seed_counts=None, legacy_seed_counts=None):
+def report(args, references, allocation, warmups, evaluations, issues, queue_rows):
     book = Workbook()
     book.remove(book.active)
     overview = make_sheet(book, "HNS 요약", (
@@ -510,7 +470,9 @@ def report(args, references, allocation, warmups, evaluations, issues, queue_row
     queue = make_sheet(book, "큐 진행", (
         "GPU", "게임", "시드", "실험", "우선순위", "단계", "상태", "Run ID", "shared warmup 경로", "사유"))
     criteria = make_sheet(book, "기준", ("항목", "내용"))
+    queued_gpus = defaultdict(set)
     for row in queue_rows:
+        queued_gpus[row["Game"]].add(row["GPU"])
         append_row(queue, tuple(row[key] for key in (
             "GPU", "Game", "Seed", "Experiment", "Priority", "Stage", "State", "Run ID", "Warmup Path", "Error")))
 
@@ -531,13 +493,12 @@ def report(args, references, allocation, warmups, evaluations, issues, queue_row
     used = {}
     for game, ref in references.items():
         if allocation:
-            groups = [allocation[game]]
-        elif queued_seed_counts is not None:
-            groups = sorted(queued_seed_counts.get(game, {}).items())
+            gpus = [allocation[game]]
+        elif not args.saved_models:
+            gpus = sorted(queued_gpus[game])
         else:
             gpus = [args.gpu_type] if args.gpu_type else sorted(observed[game] or {None}, key=lambda gpu: gpu or "")
-            groups = [(gpu, legacy_seed_counts[game]) for gpu in gpus]
-        for gpu, required in groups:
+        for gpu in gpus:
             if args.gpu_type and gpu != args.gpu_type:
                 continue
             label = gpu or "미확인"
@@ -550,9 +511,9 @@ def report(args, references, allocation, warmups, evaluations, issues, queue_row
                     candidates[seed] = result
             best = sorted(candidates.values(), key=lambda item: (-item.score, item.warmup.seed))
             worst = sorted(lowest.values())
-            selected = best[:required]
-            for count in range(1, min(max(4, required), len(best)) + 1):
-                combo = best[:count]
+            selected = best[:RECOMMENDED_SEEDS]
+            for count in range(1, len(selected) + 1):
+                combo = selected[:count]
                 append_row(options, (label, game, count, fmean(ref.hns(item.score) for item in combo),
                                      fmean(ref.hns(score) for score in worst[:count]),
                                      "동일 설정" if len({item.setting for item in combo}) == 1 else "설정 혼합",
@@ -564,13 +525,13 @@ def report(args, references, allocation, warmups, evaluations, issues, queue_row
             hns = [ref.hns(item.score) for item in selected]
             mean = fmean(hns) if hns else None
             paper = ref.hns(ref.paper)
-            verdict = combo_verdict(hns, required, paper, args.paper_tolerance)
+            verdict = combo_verdict(hns, paper, args.paper_tolerance)
             passed = verdict in PASS and gpu in GPU_MODELS
             if verdict in PASS and not passed:
                 verdict = "GPU 미확인 · " + verdict if gpu is None else "배정 대상 외 · " + verdict
-            full_count = len(selected) == required
+            full_count = len(selected) == RECOMMENDED_SEEDS
             aggregates[label].append((full_count, passed, mean))
-            append_row(summary, (label, game, required, len(local_seeds[gpu, game]), len(best), len(hns),
+            append_row(summary, (label, game, RECOMMENDED_SEEDS, len(local_seeds[gpu, game]), len(best), len(hns),
                                  mean, paper, paper - args.paper_tolerance, mean - paper if hns else None, verdict,
                                  ("동일 설정" if len({item.setting for item in selected}) == 1 else "설정 혼합")
                                  if selected else None, ", ".join(str(item.warmup.seed) for item in selected) or None))
@@ -591,9 +552,9 @@ def report(args, references, allocation, warmups, evaluations, issues, queue_row
         append_row(excluded, issue)
     experiments = sorted({row["Experiment"] for row in queue_rows if row["Experiment"]})
     for row in (
-        ("권장 시드 수", str(args.allocation) if allocation else (
-            "GPU·게임별 등록 시드 수 · 원 실험과 함께 조회한 -followup은 평가 후보로만 포함"
-            if queued_seed_counts is not None else f"{args.reference}의 Games 시트 N")),
+        ("권장 시드 수", RECOMMENDED_SEEDS),
+        ("판정에 필요한 최소 평가 시드 수", MIN_VERDICT_SEEDS),
+        ("GPU 배정표", str(args.allocation) if allocation else None),
         ("실험", ", ".join(experiments) if args.experiment else "전체"),
         ("지원 GPU", "3090 · A6000 · TITAN RTX"),
         ("과거 모델 조회 경로", str(args.saved_models) if args.saved_models else None),
@@ -627,7 +588,7 @@ def main():
     parser.add_argument("--experiment", type=experiment_name, help="Report a queued experiment and its NAME-followup jobs")
     parser.add_argument("--allocation", type=Path, help="XLSX with the 게임 배정 sheet and all 26 assigned games")
     parser.add_argument("--reference", type=Path, default=RESULTS / "main_performance_seeds.xlsx",
-                        help="Read legacy seed counts from the Games sheet when no allocation is supplied")
+                        help="Legacy reference workbook path to protect from being overwritten")
     parser.add_argument("--saved-models", type=Path, help="Include legacy shared warmups from this directory")
     parser.add_argument("--queue-dir", type=Path, action="append", help="Tracked queue to include. Repeat to merge hosts.")
     parser.add_argument("--wandb-dir", type=Path, default=ROOT / "wandb")
@@ -680,22 +641,15 @@ def main():
         if args.experiment and not jobs:
             parser.error(f"No queue jobs match experiment {args.experiment!r}")
         warmups, evaluations, issues = collect_queue_results(jobs.values())
-        queued_seed_counts = None
-        legacy_seed_counts = None
         if args.saved_models:
-            if not allocation:
-                legacy_seed_counts = load_legacy_seed_counts(args.reference)
             records = RunRecords(args.wandb_dir, args.wandb_project)
             archived = load_run_scores(args.runs_csv)
             legacy = collect(args.saved_models, records, archived, args.local_gpu_type)
             warmups = list(dict.fromkeys([*warmups, *legacy[0]]))
             evaluations = list(dict.fromkeys([*evaluations, *legacy[1]]))
             issues.extend(legacy[2])
-        else:
-            queued_seed_counts = queue_seed_counts(jobs.values())
         queue_rows = collect_queue(jobs.values(), offline=True, entity="", project="")
-        book = report(args, references, allocation, warmups, evaluations, issues, queue_rows,
-                      queued_seed_counts=queued_seed_counts, legacy_seed_counts=legacy_seed_counts)
+        book = report(args, references, allocation, warmups, evaluations, issues, queue_rows)
         output.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(dir=output.parent, suffix=".xlsx", delete=False) as stream:
             temporary = Path(stream.name)
