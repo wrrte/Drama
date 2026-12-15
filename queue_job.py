@@ -1,6 +1,7 @@
 """Run and recover a claimed Drama job one stage at a time."""
 
 import argparse
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import signal
@@ -9,17 +10,18 @@ import sys
 import time
 
 from queue_checkpoint import QueueCheckpoint
-from queue_train import (ROOT, TrainingQueue, checkpoint_available, read_json, stage_record,
+from queue_train import (ROOT, TrainingQueue, WorkerControl, checkpoint_available, read_json, stage_record,
                          stop_grace_seconds, warmup_key, write_json)
 
 
 class JobRunner:
-    def __init__(self, queue, job, fds):
+    def __init__(self, queue, job, fds, *, control=None):
         self.queue = queue
         self.job = job
         self.directory = queue.job_dir(job["id"])
         self.config = self.directory / "config.json"
         self.fds = fds
+        self.control = control
         self.stopping = False
         self.stop_grace = stop_grace_seconds()
 
@@ -27,6 +29,7 @@ class JobRunner:
         self.stopping = True
 
     def execute(self, stage, warmup=None):
+        """Return the trainer's exit code, or None if a stop request prevents launch."""
         if self.stopping:
             return 143
         job = self.job
@@ -41,16 +44,27 @@ class JobRunner:
             "DRAMA_GPU_TYPE": job["gpu_type"],
         }
         command = [sys.executable, "-u", str(ROOT / "train.py"), "--config_path", str(self.config)]
+        collector_bits = job.get("warmup_hash_bits")
         if stage == "warmup":
             command += ["--JointTrainAgent.Retrieval.enable", "True", "--JointTrainAgent.Retrieval.save_warmup", "True"]
+            if collector_bits is not None:
+                command += ["--JointTrainAgent.Retrieval.hash_bits", str(collector_bits)]
         else:
             enabled = str(stage == "retrieval")
             if warmup:
                 command += ["--branch_checkpoint", warmup["checkpoint"], "--branch_mode", enabled]
+                if stage == "retrieval" and collector_bits is not None:
+                    command += ["--rebuild_retrieval_on_resume"]
             else:
                 command += ["--JointTrainAgent.Retrieval.enable", enabled]
-        print(f"[{job['gpu_type']}] {job['game']}/{job['seed']} {stage} ({job['id']})", flush=True)
-        child = subprocess.Popen(command, cwd=ROOT, env=env, start_new_session=True, pass_fds=self.fds)
+        start = self.control.allow_start() if self.control is not None else nullcontext(True)
+        with start as allowed:
+            if self.stopping:
+                return 143
+            if not allowed:
+                return None
+            print(f"[{job['gpu_type']}] {job['game']}/{job['seed']} {stage} ({job['id']})", flush=True)
+            child = subprocess.Popen(command, cwd=ROOT, env=env, start_new_session=True, pass_fds=self.fds)
         deadline = None
         while child.poll() is None:
             if self.stopping and deadline is None:
@@ -91,7 +105,13 @@ class JobRunner:
         if provenance and provenance.get("gpu_type") != model:
             raise ValueError(f"Shared warmup was collected on {provenance.get('gpu_type')}, expected {model}")
         if warmup_key(model, config) != self.job["warmup_key"]:
-            raise ValueError(f"Shared warmup configuration does not match this job: {path}")
+            # The trainer adds parameter counts to the checkpoint config after model construction.
+            for settings in config["Models"].values():
+                for key in tuple(settings):
+                    if key.endswith("ParamNum"):
+                        del settings[key]
+            if warmup_key(model, config) != self.job["warmup_key"]:
+                raise ValueError(f"Shared warmup configuration does not match this job: {path}")
         return {"checkpoint": str(path), "run_id": path.parent.name, "state": "completed", "gpu_type": model}
 
     def select_warmup(self):
@@ -111,7 +131,7 @@ class JobRunner:
             if not record or not checkpoint_available(record["checkpoint"]):
                 code = self.execute("warmup")
                 record = self.completed("warmup")
-                if code and (self.stopping or not record):
+                if code is None or (code and (self.stopping or not record)):
                     return None, code
                 if not record or not checkpoint_available(record["checkpoint"]):
                     raise ValueError("Trainer exited without publishing its shared warmup")
@@ -135,9 +155,11 @@ class JobRunner:
                 code = self.execute(stage, warmup)
                 if not self.stopping and self.completed(stage):
                     code = 0
-                elif not code:
+                elif code == 0:
                     raise ValueError(f"{stage} exited without writing its completion record")
                 branches_run += 1
+            if code is None:
+                return "pending", None, 0
             if code:
                 status = "pending" if self.stopping else "failed"
                 return status, f"{stage} exited with code {code}", code
@@ -151,9 +173,12 @@ def main(argv=None):
     parser.add_argument("job_id")
     parser.add_argument("fds")
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--stop-support", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     queue = TrainingQueue(args.queue_dir)
-    runner = JobRunner(queue, queue.get(args.job_id), tuple(map(int, args.fds.split(","))))
+    job = queue.get(args.job_id)
+    control = WorkerControl(queue.directory, job["worker"]) if args.stop_support else None
+    runner = JobRunner(queue, job, tuple(map(int, args.fds.split(","))), control=control)
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, runner.stop)
     try:

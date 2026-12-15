@@ -1,7 +1,7 @@
 """Durable training queues with one worker per physical GPU."""
 
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from copy import deepcopy
 import fcntl
 import hashlib
@@ -54,7 +54,7 @@ def fingerprint(value):
     return hashlib.sha256(json_text(value).encode()).hexdigest()
 
 
-def warmup_key(model, config):
+def warmup_key(model, config, *, hash_bits=None):
     config = deepcopy(config)
     config.pop("n", None)
     config.pop("Wandb", None)
@@ -66,6 +66,8 @@ def warmup_key(model, config):
     retrieval = config["JointTrainAgent"]["Retrieval"]
     for key in ("enable", "save_warmup", "target", "anchor_weight", "batch_size_reduction", "hash_method"):
         retrieval.pop(key, None)
+    if hash_bits is not None:
+        retrieval["hash_bits"] = hash_bits
     return fingerprint({"version": 1, "gpu_type": model, "config": config})
 
 
@@ -194,22 +196,22 @@ class TrainingQueue:
                    (job_id, name, json_text(details), time.time()))
 
     @staticmethod
-    def seed_candidates(model, count, db=None):
+    def seed_candidates(model, count, db=None, *, reserved=()):
         start = (GPU_MODELS.index(model) + 1) * 1_000_000
-        used = set()
+        used = set(reserved)
         if db is not None:
-            used = {row[0] for row in db.execute(
+            used.update(row[0] for row in db.execute(
                 "SELECT seed FROM seed_reservations WHERE seed BETWEEN ? AND ? "
                 "UNION SELECT seed FROM game_seeds WHERE seed BETWEEN ? AND ?",
-                (start, start + 999_999, start, start + 999_999))}
+                (start, start + 999_999, start, start + 999_999)))
         seeds = list(islice((seed for seed in range(start, start + 1_000_000) if seed not in used), count))
         if len(seeds) != count:
             raise ValueError(f"Seed range exhausted for {model}")
         return seeds
 
-    def enqueue(self, build, *, experiment=None, migrations=None, allocate=None):
+    def enqueue(self, build, *, experiment=None, migrations=None, allocate=None, reserved_seeds=()):
         with self.connect() as db:
-            seeds = self.seed_candidates(*allocate, db) if allocate else None
+            seeds = self.seed_candidates(*allocate, db, reserved=reserved_seeds) if allocate else None
             specs = build(seeds)
             fingerprints = [fingerprint({key: value for key, value in spec.items() if key != "priority"})
                             for spec in specs]
@@ -344,21 +346,60 @@ def gpu_busy(device):
     return any(line.strip().isdigit() for line in info.splitlines())
 
 
+def worker_key(device):
+    return hashlib.sha256(f"{device['host']}:{device['uuid']}".encode()).hexdigest()[:24]
+
+
 def gpu_lock_path(device):
     # Match the sibling STORM-1 worker's lock, including its UUID-derived name.
     storm = ROOT.parent / "STORM-1"
     directory = storm / "training_queue" if (storm / "queue_train.py").is_file() else queue_directory()
     directory = Path(os.environ.get("DRAMA_GPU_LOCK_DIR", str(directory))).expanduser()
-    key = hashlib.sha256(f"{device['host']}:{device['uuid']}".encode()).hexdigest()[:24]
-    return directory / f"worker_{key}.lock"
+    return directory / f"worker_{worker_key(device)}.lock"
+
+
+class WorkerControl:
+    """Serialize stop requests with job claims and trainer launches on one GPU."""
+
+    def __init__(self, directory, device):
+        self.gpu_lock = gpu_lock_path(device)
+        control = directory / "workers" / worker_key(device)
+        self.launch_lock = control / "launch.lock"
+        self.active_lock = control / "active.lock"
+        self.stop_file = control / "stop"
+
+    @contextmanager
+    def worker(self):
+        with ExitStack() as active:
+            with lock(self.launch_lock):
+                guard = active.enter_context(lock(self.gpu_lock, blocking=False))
+                active.enter_context(lock(self.active_lock, blocking=False))
+                self.stop_file.unlink(missing_ok=True)
+            yield guard
+
+    @contextmanager
+    def allow_start(self):
+        with lock(self.launch_lock):
+            yield not self.stop_file.exists()
+
+    def request_stop(self):
+        with lock(self.launch_lock):
+            try:
+                with lock(self.active_lock, blocking=False):
+                    pass
+            except BlockingIOError:
+                self.stop_file.touch()
+                return
+            raise ValueError("No active Drama queue worker with stop support on this GPU")
 
 
 def run_worker(directory, index, *, once=False, max_jobs=0):
     grace = stop_grace_seconds()
     device = detect_device(index)
     queue = TrainingQueue(directory)
+    control = WorkerControl(queue.directory, device)
     processed = 0
-    with lock(gpu_lock_path(device), blocking=False) as guard:
+    with control.worker() as guard:
         print(f"GPU {index} ({device['gpu_type']}), queue {queue.database}", flush=True)
         interrupted_by = None
 
@@ -370,8 +411,12 @@ def run_worker(directory, index, *, once=False, max_jobs=0):
         signals = (signal.SIGINT, signal.SIGTERM)
         handlers = {sig: signal.signal(sig, stop) for sig in signals}
         try:
-            while interrupted_by is None:
-                job, lease = (None, None) if gpu_busy(device) else queue.claim(device)
+            while interrupted_by is None and not control.stop_file.exists():
+                busy = gpu_busy(device)
+                with control.allow_start() as allowed:
+                    if interrupted_by is not None or not allowed:
+                        break
+                    job, lease = (None, None) if busy else queue.claim(device)
                 if job is None:
                     if interrupted_by is not None:
                         break
@@ -392,6 +437,9 @@ def run_worker(directory, index, *, once=False, max_jobs=0):
         finally:
             for sig, handler in handlers.items():
                 signal.signal(sig, handler)
+    if interrupted_by is None:
+        print(f"GPU {index}: stopped taking queue jobs", flush=True)
+        return 0
     return 128 + interrupted_by
 
 
@@ -400,7 +448,7 @@ def run_claimed(queue, job, guard, lease, once, grace, stopping):
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": device["uuid"]}
     fds = (guard.fileno(), lease.fileno())
     command = [sys.executable, "-u", str(ROOT / "queue_job.py"), str(queue.directory), job["id"],
-               ",".join(map(str, fds))]
+               ",".join(map(str, fds)), "--stop-support"]
     if once:
         command.append("--once")
     try:

@@ -107,6 +107,10 @@ python check_shared_warmup_results.py --experiment pong-retrieval --gpu-type tit
 - With the default `Both` setting, the worker collects or reuses a compatible warmup and
   runs Retrieval O then X. Use `--resume-from PATH` with a single game and seed for an existing
   compatible Drama warmup.
+- From another terminal, run `python stop.py --3` to stop the GPU 3 worker after its current
+  warmup, retrieval, or baseline stage finishes. An idle worker exits without claiming a job.
+  Unfinished stages remain available to workers in the same GPU pool. For a custom queue, use the
+  worker's `DRAMA_QUEUE_DIR` or `python stop.py --3 --queue-dir PATH`.
 - `Ctrl-C` or `SIGTERM` gives the active trainer up to 120 seconds to reach an episode boundary
   and save its full training state. Set `DRAMA_QUEUE_STOP_GRACE` to change the timeout. The job
   returns to the GPU model's queue, where the next worker skips completed stages and loads the

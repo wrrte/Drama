@@ -198,7 +198,7 @@ def joint_train_world_model_agent(config, logdir,
                                   replay_buffer: ReplayBuffer,
                                   world_model: WorldModel, agent: agents.ActorCriticAgent,
                                   logger, resume_state=None, resume_rng=None, queue_stage=None,
-                                  queue_checkpoint=None):
+                                  queue_checkpoint=None, rebuild_retrieval=False):
     os.makedirs(f"{logdir}/ckpt", exist_ok=True)
 
 
@@ -261,7 +261,9 @@ def joint_train_world_model_agent(config, logdir,
     resume_hash_changed = False
     if "retrieval" in state:
         stored = state["retrieval"]
-        compatible = retrieval_manager.hash_method_matches(stored)
+        projection = stored.get("hash_proj")
+        compatible = (not rebuild_retrieval and retrieval_manager.hash_method_matches(stored)
+                      and (projection is None or projection.shape == retrieval_manager.hash_proj.shape))
         if hash_built and retrieval_manager.use_pca and stored.get("hash_mean") is None:
             compatible = False
         retrieval_manager.load_state_dict(stored, restore_hash=compatible)
@@ -589,6 +591,7 @@ def parse_training_args(config, argv=None):
     resume.add_argument('--resume_from', help='Resume a Drama shared_warmup checkpoint directory')
     resume.add_argument('--branch_checkpoint', help=argparse.SUPPRESS)
     parser.add_argument('--branch_mode', type=parse_retrieval_mode, help=argparse.SUPPRESS)
+    parser.add_argument('--rebuild_retrieval_on_resume', action='store_true', help=argparse.SUPPRESS)
     args, config_args = parser.parse_known_args(argv)
     if args.branch_checkpoint:
         if args.branch_mode not in (True, False):
@@ -784,6 +787,7 @@ if __name__ == "__main__":
         checkpoint_dir, result = joint_train_world_model_agent(
             config, logdir, replay_buffer, world_model, agent, logger, resume_state=resume_state, resume_rng=resume_rng,
             queue_stage=queue["stage"] if queue else None, queue_checkpoint=queue_checkpoint,
+            rebuild_retrieval=training_args.rebuild_retrieval_on_resume and resume_path is None,
         )
 
         if queue:
