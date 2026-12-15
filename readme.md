@@ -105,9 +105,14 @@ python check_shared_warmup_results.py --experiment pong-retrieval --gpu-type tit
   Use `--set JointTrainAgent.Retrieval.target 32` for a training override and `--dry-run`
   to preview the effective config. A named experiment fixes the submitted job set for each pool.
 - With the default `Both` setting, the worker collects or reuses a compatible warmup and
-  runs Retrieval O then X. A retry keeps completed stages and restarts an unfinished branch
-  from its shared warmup. Use `--resume-from PATH` with a single game and seed for an existing
+  runs Retrieval O then X. Use `--resume-from PATH` with a single game and seed for an existing
   compatible Drama warmup.
+- `Ctrl-C` or `SIGTERM` gives the active trainer up to 120 seconds to reach an episode boundary
+  and save its full training state. Set `DRAMA_QUEUE_STOP_GRACE` to change the timeout. The job
+  returns to the GPU model's queue, where the next worker skips completed stages and loads the
+  latest published checkpoint for the unfinished stage. With no such checkpoint, it uses the
+  shared warmup when available or starts the stage from scratch. The Atari environment resets
+  on resume.
 - Queue reports are written to `results/experiments/NAME/`. The Excel file includes stage status,
   W&B run links, and per-seed O/X and HNS comparisons grouped by settings. The warmup checker uses
   completed stages recorded in SQLite-backed queues and their 50k warmup and 105k evaluation data.

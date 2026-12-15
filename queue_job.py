@@ -8,8 +8,9 @@ import subprocess
 import sys
 import time
 
+from queue_checkpoint import QueueCheckpoint
 from queue_train import (ROOT, TrainingQueue, checkpoint_available, read_json, stage_record,
-                         warmup_key, write_json)
+                         stop_grace_seconds, warmup_key, write_json)
 
 
 class JobRunner:
@@ -20,6 +21,7 @@ class JobRunner:
         self.config = self.directory / "config.json"
         self.fds = fds
         self.stopping = False
+        self.stop_grace = stop_grace_seconds()
 
     def stop(self, *_):
         self.stopping = True
@@ -53,7 +55,7 @@ class JobRunner:
         while child.poll() is None:
             if self.stopping and deadline is None:
                 self.signal_group(child.pid, signal.SIGTERM)
-                deadline = time.monotonic() + 120
+                deadline = time.monotonic() + self.stop_grace
             if deadline is not None and time.monotonic() >= deadline:
                 self.signal_group(child.pid, signal.SIGKILL)
                 break
@@ -126,7 +128,7 @@ class JobRunner:
             if stage == "warmup":
                 warmup, code = self.select_warmup()
             elif self.completed(stage):
-                continue
+                code = 0
             elif once and branches_run:
                 return "pending", None, 0
             else:
@@ -139,6 +141,7 @@ class JobRunner:
             if code:
                 status = "pending" if self.stopping else "failed"
                 return status, f"{stage} exited with code {code}", code
+            QueueCheckpoint(self.directory, stage).clear()
         return "completed", None, 0
 
 

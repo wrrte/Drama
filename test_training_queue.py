@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from enqueue_train import DEFAULT_CONFIG, load_config, make_spec
+from queue_checkpoint import QueueCheckpoint
 from queue_job import JobRunner
 from queue_train import TrainingQueue, stage_record, write_json
 
@@ -50,6 +51,32 @@ class TrainingQueueTest(unittest.TestCase):
         for _, lease in claims:
             if lease:
                 lease.close()
+
+    def test_incomplete_resume_save_preserves_the_last_published_checkpoint(self):
+        job_dir = self.queue.job_dir(self.submit(12, 5))
+        resume = QueueCheckpoint(job_dir, "retrieval")
+
+        def save_complete(path):
+            (path / "config.pt").write_bytes(b"config")
+            (path / "training_state.pt").write_bytes(b"state")
+
+        self.assertIsNone(resume.resume_path())
+        previous = resume.save(save_complete)
+        partial = resume.directory / "checkpoint-abandoned"
+        partial.mkdir()
+        (partial / "training_state.pt").write_bytes(b"partial")
+
+        with self.assertRaisesRegex(ValueError, "Incomplete training checkpoint"):
+            resume.save(lambda path: (path / "config.pt").write_bytes(b"config"))
+        self.assertEqual(resume.resume_path(), previous)
+        self.assertFalse(partial.exists())
+        self.assertIsNone(QueueCheckpoint(job_dir, "baseline").resume_path())
+
+        replacement = resume.save(save_complete)
+        self.assertEqual(resume.resume_path(), replacement)
+        self.assertFalse(previous.exists())
+        resume.clear()
+        self.assertIsNone(resume.resume_path())
 
     def test_retry_reuses_warmup_and_skips_completed_branch(self):
         job_id = self.submit(12, 5)

@@ -24,9 +24,11 @@ from envs.my_atari import Atari
 from eval import eval_episodes
 import warnings
 import ast
+import signal
 import sys
 from pathlib import Path
 
+from queue_checkpoint import QueueCheckpoint
 from queue_train import write_json
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
@@ -195,7 +197,8 @@ def world_model_imagine_data(replay_buffer: ReplayBuffer,
 def joint_train_world_model_agent(config, logdir,
                                   replay_buffer: ReplayBuffer,
                                   world_model: WorldModel, agent: agents.ActorCriticAgent,
-                                  logger, resume_state=None, resume_rng=None, queue_stage=None):
+                                  logger, resume_state=None, resume_rng=None, queue_stage=None,
+                                  queue_checkpoint=None):
     os.makedirs(f"{logdir}/ckpt", exist_ok=True)
 
 
@@ -262,14 +265,23 @@ def joint_train_world_model_agent(config, logdir,
         if hash_built and retrieval_manager.use_pca and stored.get("hash_mean") is None:
             compatible = False
         retrieval_manager.load_state_dict(stored, restore_hash=compatible)
-        resume_hash_changed = retrieval_manager.enabled and not compatible
+        resume_hash_changed = retrieval_manager.enabled and (
+            not compatible or state.get("resume_hash_changed", False))
         hash_built = hash_built and compatible
     last_rebuild_step = state.get("last_rebuild_step", -retrieval_config.get("global_rebuild_cooldown", 2000))
     if resume_rng is not None:
         restore_rng_state(resume_rng)
 
+    def save_training_state(directory, next_step):
+        snapshot = {**state, "next_step": next_step, "episode_rewards": list(episode_rewards),
+                    "retrieval": retrieval_manager.state_dict(), "last_rebuild_step": last_rebuild_step,
+                    "hash_built": hash_built, "resume_hash_changed": resume_hash_changed}
+        save_branch_checkpoint(directory, config, world_model, agent, replay_buffer, snapshot)
+
     # sample and train
-    for total_steps in tqdm(range(state.get("next_step", 0), config.JointTrainAgent.SampleMaxSteps), desc='Training'):
+    start_step = state.get("next_step", 0)
+    final_step = config.JointTrainAgent.SampleMaxSteps
+    for total_steps in tqdm(range(start_step, final_step), desc='Training'):
         is_retrieval_warmup = retrieval_warmup(retrieval_config, total_steps, episode_rewards, state)
         if shared_warmup and not is_retrieval_warmup and not at_episode_boundary:
             if not waiting_to_branch:
@@ -289,11 +301,9 @@ def joint_train_world_model_agent(config, logdir,
             # The final transition and its training updates are complete. Zero
             # warmup can branch before the first action without inventing a boundary.
             logger.log("Retrieval/shared_warmup_ended_at_step", total_steps, global_step=total_steps)
-            state.update(next_step=total_steps, warmup_finished=True, episode_rewards=list(episode_rewards),
-                         retrieval=retrieval_manager.state_dict(), last_rebuild_step=last_rebuild_step,
-                         hash_built=hash_built)
+            state["warmup_finished"] = True
             checkpoint_dir = str(Path(logdir, "shared_warmup").resolve())
-            save_branch_checkpoint(checkpoint_dir, config, world_model, agent, replay_buffer, state)
+            save_training_state(checkpoint_dir, total_steps)
             print(f"Reusable warmup saved: {checkpoint_dir} (--resume_from)", flush=True)
             env.close()
             return checkpoint_dir, {"next_step": total_steps}
@@ -434,7 +444,21 @@ def joint_train_world_model_agent(config, logdir,
             torch.save(world_model.state_dict(), f"{logdir}/ckpt/world_model.pth")
             torch.save(agent.state_dict(), f"{logdir}/ckpt/agent.pth")
 
-    final_step = config.JointTrainAgent.SampleMaxSteps
+        if queue_checkpoint is not None and queue_checkpoint.stop_requested and at_episode_boundary:
+            next_step = total_steps + 1
+            checkpoint = queue_checkpoint.save(lambda path: save_training_state(path, next_step))
+            print(f"Queue checkpoint saved at step {next_step}: {checkpoint}", flush=True)
+            env.close()
+            raise SystemExit(143)
+
+    if queue_checkpoint is not None:
+        # Keep the trained state until final evaluation and stage publication both succeed.
+        if not shared_warmup and start_step < final_step:
+            queue_checkpoint.save(lambda path: save_training_state(path, final_step))
+        if queue_checkpoint.stop_requested:
+            env.close()
+            raise SystemExit(143)
+
     result = {"next_step": final_step}
     if config.Evaluate.DuringTraining == "End":
         scores = eval_episodes(config, world_model, agent, logger, final_step)
@@ -674,6 +698,14 @@ if __name__ == "__main__":
     torch.backends.cudnn.benchmark = True
     warnings.filterwarnings("ignore")
 
+    queue = queue_metadata()
+    job_dir = Path(os.environ["DRAMA_QUEUE_JOB_DIR"]) if queue else None
+    queue_checkpoint = QueueCheckpoint(job_dir, queue["stage"]) if queue else None
+    if queue_checkpoint is not None:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, queue_checkpoint.request_stop)
+    resume_path = queue_checkpoint.resume_path() if queue_checkpoint is not None else None
+
     with open(Path(__file__).resolve().parent / 'config_files/configure.yaml', 'r') as file:
         config = yaml.safe_load(file)
 
@@ -711,15 +743,14 @@ if __name__ == "__main__":
     if (config.BasicSettings.Compile and os.name != "nt"):  # compilation is not supported on windows
         world_model = torch.compile(world_model)
         agent = torch.compile(agent)
-    if config.BasicSettings.SavePath != 'None' and not training_args.resume_from:
+    checkpoint_to_load = resume_path or training_args.resume_from
+    if config.BasicSettings.SavePath != 'None' and not checkpoint_to_load:
         print('Loading models')
         world_model.load_state_dict(torch.load(f"{config.BasicSettings.SavePath}/world_model.pth"))
         agent.load_state_dict(torch.load(f"{config.BasicSettings.SavePath}/agent.pth"))
    
-    queue = queue_metadata()
     logger = WandbLogger(config=config, project=config.Wandb.Init.Project, mode=config.Wandb.Init.Mode,
                          queue=queue)
-    job_dir = Path(os.environ["DRAMA_QUEUE_JOB_DIR"]) if queue else None
     run_path = f"{config.n}/{config.BasicSettings.Env_name}/{logger.run.id}"
     logdir = job_dir / "runs" / run_path if queue else Path(f"./saved_models/{run_path}")
     if queue:
@@ -736,27 +767,31 @@ if __name__ == "__main__":
         is_discrete=is_discrete
     )
     resume_state = resume_rng = None
+    if checkpoint_to_load:
+        resume_state, resume_rng = load_branch_checkpoint(checkpoint_to_load, world_model, agent, replay_buffer)
+        print(f"Resuming training from {checkpoint_to_load} at step {resume_state['next_step']}", flush=True)
     if training_args.resume_from:
-        resume_state, resume_rng = load_branch_checkpoint(training_args.resume_from, world_model, agent, replay_buffer)
-        print(f"Resuming training from {training_args.resume_from} at step {resume_state['next_step']}")
+        # Keep the original warmup provenance when resuming within a branch.
+        warmup_step = resume_state.setdefault("shared_warmup_step", resume_state["next_step"])
         Path(logdir).mkdir(parents=True, exist_ok=True)
         write_json(logdir / 'shared_warmup.json', {
             'checkpoint': training_args.resume_from,
-            'next_step': resume_state['next_step'], 'retrieval_enabled': mode,
+            'next_step': warmup_step, 'retrieval_enabled': mode,
             'environment_reset': True,
         })
 
-    # train
-    checkpoint_dir, result = joint_train_world_model_agent(
-        config, logdir, replay_buffer, world_model, agent, logger, resume_state=resume_state, resume_rng=resume_rng,
-        queue_stage=queue["stage"] if queue else None,
-    )
+    try:
+        checkpoint_dir, result = joint_train_world_model_agent(
+            config, logdir, replay_buffer, world_model, agent, logger, resume_state=resume_state, resume_rng=resume_rng,
+            queue_stage=queue["stage"] if queue else None, queue_checkpoint=queue_checkpoint,
+        )
 
-    if queue:
-        record.update(result, state="completed")
-        if checkpoint_dir:
-            record["checkpoint"] = checkpoint_dir
-        record_queue_run(job_dir, logdir, record)
-    logger.close()
+        if queue:
+            record.update(result, state="completed")
+            if checkpoint_dir:
+                record["checkpoint"] = checkpoint_dir
+            record_queue_run(job_dir, logdir, record)
+    finally:
+        logger.close()
     if checkpoint_dir and not queue:
         launch_warmup_branches(checkpoint_dir, mode, config.JointTrainAgent.Retrieval.hash_method)

@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 from itertools import islice
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -112,6 +113,13 @@ def lock(path, *, blocking=True):
 
 def queue_directory():
     return Path(os.environ.get("DRAMA_QUEUE_DIR", str(QUEUE_DIR))).expanduser().resolve()
+
+
+def stop_grace_seconds():
+    seconds = float(os.environ.get("DRAMA_QUEUE_STOP_GRACE", "120"))
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError("DRAMA_QUEUE_STOP_GRACE must be a finite, nonnegative number of seconds")
+    return seconds
 
 
 def stage_record(job_dir, stage):
@@ -346,42 +354,48 @@ def gpu_lock_path(device):
 
 
 def run_worker(directory, index, *, once=False, max_jobs=0):
+    grace = stop_grace_seconds()
     device = detect_device(index)
     queue = TrainingQueue(directory)
     processed = 0
     with lock(gpu_lock_path(device), blocking=False) as guard:
         print(f"GPU {index} ({device['gpu_type']}), queue {queue.database}", flush=True)
-        stopping = False
+        interrupted_by = None
 
-        def stop(_signum, _frame):
-            nonlocal stopping
-            stopping = True
+        def stop(signum, _frame):
+            nonlocal interrupted_by
+            if interrupted_by is None:
+                interrupted_by = signum
 
         signals = (signal.SIGINT, signal.SIGTERM)
         handlers = {sig: signal.signal(sig, stop) for sig in signals}
         try:
-            while not stopping:
+            while interrupted_by is None:
                 job, lease = (None, None) if gpu_busy(device) else queue.claim(device)
                 if job is None:
-                    if once or stopping:
+                    if interrupted_by is not None:
+                        break
+                    if once:
                         return 0
                     time.sleep(5)
                     continue
                 with lease:
-                    if stopping:
+                    if interrupted_by is not None:
                         queue.finish(job["id"], "pending")
                         break
-                    code = run_claimed(queue, job, guard, lease, once, lambda: stopping)
+                    code = run_claimed(queue, job, guard, lease, once, grace, lambda: interrupted_by is not None)
+                if interrupted_by is not None:
+                    break
                 processed += 1
                 if once or (max_jobs and processed >= max_jobs):
                     return code
         finally:
             for sig, handler in handlers.items():
                 signal.signal(sig, handler)
-    return 143
+    return 128 + interrupted_by
 
 
-def run_claimed(queue, job, guard, lease, once, stopping):
+def run_claimed(queue, job, guard, lease, once, grace, stopping):
     device = job["worker"]
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": device["uuid"]}
     fds = (guard.fileno(), lease.fileno())
@@ -392,13 +406,13 @@ def run_claimed(queue, job, guard, lease, once, stopping):
     try:
         child = subprocess.Popen(command, cwd=ROOT, env=env, start_new_session=True, pass_fds=fds)
     except OSError as error:
-        queue.finish(job["id"], "failed", str(error))
+        queue.finish(job["id"], "pending" if stopping() else "failed", str(error))
         return 1
     deadline = None
     while child.poll() is None:
         if stopping() and deadline is None:
             child.send_signal(signal.SIGTERM)
-            deadline = time.monotonic() + 135
+            deadline = time.monotonic() + grace + 10
         if deadline is not None and time.monotonic() >= deadline:
             # The trainer holds the lease if it survived a forced runner shutdown.
             child.kill()
