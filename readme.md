@@ -101,6 +101,9 @@ python check_shared_warmup_results.py --experiment pong-retrieval --gpu-type tit
   `python queue_train.py retry JOB_ID` after a failure.
 - `queue_status.py` shows running and pending jobs for the GPU models on the current host.
   Use `--all` to include completed and failed jobs, and repeat `--gpu-type` to select multiple pools.
+- With no game or seed arguments, `enqueue_train.py` uses the enabled entries in
+  `config_files/game_seeds/type_<GPU>.json`. Set `enabled: false` to exclude a pair from this
+  default selection. You can still request it explicitly on its assigned GPU model.
 - Use `--seeds`, `--game-seeds '{"Pong":[123,124]}'`, or `--new-seeds` to select seeds.
   Use `--set JointTrainAgent.Retrieval.target 32` for a training override and `--dry-run`
   to preview the effective config. A named experiment fixes the submitted job set for each pool.
@@ -127,6 +130,20 @@ python check_shared_warmup_results.py --experiment pong-retrieval --gpu-type tit
 - For a legacy text queue, stop its old workers, then run
   `python queue_train.py migrate --gpu-type A6000 --dry-run` and rerun without `--dry-run`
   to import it. The importer accepts `python train.py` argument lists and leaves the source file in place.
+
+This command previews a sweep with the saved A6000 game and seed pairs.
+
+```bash
+python enqueue_train.py --gpu-type A6000 --experiment retrieval-grid \
+    --warmup-offset-pairs '[[40000,-2],[50000,-3]]' \
+    --hash-target-pairs '[[9,4],[10,8],[12,16]]' --dry-run
+```
+
+Each game, seed, and warmup/offset pair shares one warmup checkpoint. Each hash/target pair
+adds a retrieval job, and `Retrieval.enable=Both` adds one baseline job per shared warmup.
+Retrieval jobs rebuild their own hash index from the shared checkpoint. An omitted or empty
+pair list uses the corresponding scalar settings from the config. Use `-1` or `"dynamic_warmup"`
+for dynamic warmup. Remove `--dry-run` to submit the jobs.
 
 By default, SQLite and queued checkpoints live under `training_queue/` on each host.
 Set `DRAMA_QUEUE_DIR` to use a different directory. To combine separate hosts in one report,

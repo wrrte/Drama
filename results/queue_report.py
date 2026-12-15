@@ -21,11 +21,13 @@ FIELDS = (
 )
 
 
-def settings_id(config):
+def settings_id(config, *, warmup_hash_bits=None):
     settings = deepcopy(config)
     del settings["BasicSettings"]["Seed"], settings["BasicSettings"]["Env_name"]
     settings.pop("n", None)
     settings.pop("Wandb", None)
+    if warmup_hash_bits is not None:
+        settings["warmup_hash_bits"] = warmup_hash_bits
     return fingerprint(settings)[:12]
 
 
@@ -53,7 +55,7 @@ def collect(jobs, *, offline, entity, project):
         warmup = pinned or stage_record(directory, "warmup")
         config = job["config"]
         retrieval = config["JointTrainAgent"]["Retrieval"]
-        setting = settings_id(config)
+        setting = settings_id(config, warmup_hash_bits=job.get("warmup_hash_bits"))
         unfinished = False
         for stage in job["stages"]:
             record = stage_record(directory, stage)
@@ -100,7 +102,7 @@ def collect(jobs, *, offline, entity, project):
     return rows
 
 
-def save_excel(path, rows):
+def save_excel(path, rows, jobs=()):
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -111,6 +113,9 @@ def save_excel(path, rows):
     summary.append(("GPU", "단계", "대기", "실행 중", "완료", "실패", "전체"))
     states = defaultdict(Counter)
     by_job = defaultdict(dict)
+    comparisons = {job["id"]: job["comparison_group"] for job in jobs if job.get("comparison_group")}
+    sweep_baselines = {}
+    sweep_retrievals = set()
     runs = book.create_sheet("Runs")
     runs.append(FIELDS)
     for row in rows:
@@ -122,6 +127,11 @@ def save_excel(path, rows):
         states[row["GPU"], row["Stage"]][row["State"]] += 1
         if row["Stage"] != "warmup":
             by_job[row["Job ID"]][row["Stage"]] = row
+            group = comparisons.get(row["Job ID"])
+            if group and row["Stage"] == "retrieval":
+                sweep_retrievals.add(group)
+            if group and row["Stage"] == "baseline" and row["State"] == "completed" and row["Warmup Path"]:
+                sweep_baselines.setdefault((group, row["Warmup Path"]), row)
     for (model, stage), counts in sorted(states.items()):
         summary.append((model, stage, *(counts[key] for key in ("pending", "running", "completed", "failed")),
                         sum(counts.values())))
@@ -132,6 +142,11 @@ def save_excel(path, rows):
     for stages in by_job.values():
         on, off = stages.get("retrieval", {}), stages.get("baseline", {})
         first = on or off
+        comparison = comparisons.get(first["Job ID"])
+        if comparison and on:
+            off = sweep_baselines.get((comparison, on["Warmup Path"]), off)
+        elif comparison in sweep_retrievals:
+            continue
         o, x = on.get("Eval Return"), off.get("Eval Return")
         oh, xh = on.get("Eval HNS"), off.get("Eval HNS")
         delta = o - x if o is not None and x is not None else None
@@ -207,9 +222,10 @@ def main(args):
         writer.writerows(rows)
         write_atomic(output, contents.getvalue())
         manifest_jobs = [{key: job.get(key) for key in ("id", "experiment", "gpu_type", "game", "seed", "stages",
-                                                      "config", "warmup_key", "resume_from")} for job in jobs]
+                                                      "config", "warmup_key", "resume_from", "warmup_hash_bits",
+                                                      "comparison_group")} for job in jobs]
         write_json(manifest, {"experiment": args.experiment, "jobs": manifest_jobs})
         print(f"{len(jobs)} jobs, {len(rows)} stages → {output}")
         if args.excel or args.excel_output:
-            save_excel(excel, rows)
+            save_excel(excel, rows, jobs)
             print(f"Excel → {excel}")

@@ -77,7 +77,7 @@ def sweep_pairs(config, warmups, hashes):
     max_bits = 62
     if hashes and retrieval.get("use_pca", True):
         model = config["Models"]["WorldModel"]
-        max_bits = min(max_bits, model["CategoricalDim"] * model["ClassDim"], retrieval["max_pca_samples"])
+        max_bits = min(max_bits, model["CategoricalDim"] * model["ClassDim"], retrieval.get("max_pca_samples", 10000))
 
     def warmup_pair(steps, offset):
         if isinstance(steps, str) and steps.strip().lower() == "dynamic_warmup":
