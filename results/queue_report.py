@@ -10,7 +10,7 @@ from statistics import fmean, median
 import sys
 from tempfile import NamedTemporaryFile
 
-from queue_train import ROOT, fingerprint, lock, read_jobs, read_json, stage_record, write_atomic, write_json
+from queue_train import ROOT, fingerprint, lock, read_jobs, read_json, report_stage_record, stage_record, write_atomic, write_json
 
 
 FIELDS = (
@@ -58,7 +58,7 @@ def collect(jobs, *, offline, entity, project):
         setting = settings_id(config, warmup_hash_bits=job.get("warmup_hash_bits"))
         unfinished = False
         for stage in job["stages"]:
-            record = stage_record(directory, stage)
+            record = report_stage_record(directory, stage)
             if stage == "warmup" and pinned:
                 record = pinned
             expected = record.get("attempt") == job["attempts"]

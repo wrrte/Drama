@@ -18,7 +18,7 @@ from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 import yaml
 
-from queue_train import GPU_MODELS, experiment_name, gpu_type, queue_directory, read_jobs, stage_record
+from queue_train import GPU_MODELS, experiment_name, gpu_type, queue_directory, read_jobs, report_stage_record
 from results.convert_csv_to_excel import REFERENCE_SCORES
 
 
@@ -350,7 +350,7 @@ def collect(saved_models, records, archive, local_gpu):
 
 
 def completed_queue_stage(job_dir, job, stage):
-    record = stage_record(job_dir, stage)
+    record = report_stage_record(job_dir, stage)
     if record.get("state") != "completed":
         return None
     if (record.get("job_id"), record.get("stage"), record.get("gpu_type"), record.get("experiment")) != (

@@ -134,6 +134,28 @@ def stage_record(job_dir, stage):
     return record or {}
 
 
+def report_stage_record(job_dir, stage):
+    """Training and recovery always use stage_record. Only reports consult the NAS."""
+    local = stage_record(job_dir, stage)
+    if (stage not in ("baseline", "retrieval") or local.get("state") != "completed"
+            or local.get("gpu_type") != "A6000" or socket.gethostname().split(".")[0].upper() != "A6000"
+            or job_dir.parent != QUEUE_DIR / "jobs"):
+        return local
+    run = Path(local.get("run_dir") or ".")
+    if not run.is_relative_to(job_dir / "runs") or ".." in run.parts:
+        return local
+    weight = run / "ckpt/world_model.pth"
+    archive = Path("/mnt/nas_storage/choemj/A6000/Drama")
+    if not weight.is_symlink() or weight.readlink() != archive / weight.relative_to(ROOT):
+        return local
+    record = read_json(archive / run.relative_to(ROOT) / "queue_run.json")
+    if record is None:
+        return local
+    if any(record.get(k) != local.get(k) for k in ("job_id", "stage", "run_id", "attempt", "gpu_type", "state", "next_step")):
+        raise ValueError(f"NAS result does not match the completed stage: {run}")
+    return record
+
+
 def checkpoint_available(path):
     path = Path(path)
     try:

@@ -5,6 +5,7 @@ from contextlib import nullcontext
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -164,6 +165,16 @@ class JobRunner:
                 status = "pending" if self.stopping else "failed"
                 return status, f"{stage} exited with code {code}", code
             QueueCheckpoint(self.directory, stage).clear()
+            if (stage != "warmup" and self.job.get("gpu_type") == "A6000"
+                    and socket.gethostname().split(".")[0].upper() == "A6000"
+                    and self.queue.directory == ROOT / "training_queue"):
+                if str(ROOT.parent) not in sys.path:
+                    sys.path.append(str(ROOT.parent))
+                try:
+                    from archive_100k import launch
+                    launch(ROOT, self.queue.directory, self.job["id"])
+                except ImportError as exc:
+                    print(f"NAS archive deferred: {exc}", file=sys.stderr, flush=True)
         return "completed", None, 0
 
 
