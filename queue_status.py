@@ -2,12 +2,15 @@
 
 import argparse
 from collections import Counter
+import json
 from pathlib import Path
+from statistics import fmean
 import sqlite3
 import subprocess
 import sys
 
-from queue_train import checkpoint_available, gpu_type, queue_directory, read_jobs, read_json, stage_record
+from queue_train import (SCREENING_TARGET, SCREENING_TOLERANCE, TrainingQueue, checkpoint_available,
+                         gpu_type, queue_directory, read_jobs, read_json, retry_command, stage_record)
 
 
 STAGE_LABELS = {"baseline": "baseline 학습·평가", "retrieval": "retrieval 학습·평가"}
@@ -87,6 +90,29 @@ def describe_job(directory, job):
     return " → ".join(steps), progress
 
 
+def report_screening(directory, models):
+    """Show persisted decisions, including seeds selected from older experiments."""
+    with TrainingQueue(directory, preview=True).connect() as db:
+        for group in db.execute("SELECT * FROM screening ORDER BY gpu_type,game"):
+            model, game = group["gpu_type"], group["game"]
+            if model not in models:
+                continue
+            rows = db.execute("""SELECT s.seed,s.score,j.id,j.status FROM screening_seeds s
+                                 JOIN jobs j ON j.id=s.job_id WHERE s.gpu_type=? AND s.game=?
+                                 AND s.decision IN ('candidate','accepted') ORDER BY s.score DESC,j.seq""",
+                              (model, game)).fetchall()
+            random, human, paper = json.loads(group["reference"])
+            floor = (paper - random) / (human - random) - SCREENING_TOLERANCE
+            done = [r for r in rows if r["score"] is not None]
+            top = done[:SCREENING_TARGET]
+            mean = f"{fmean((r['score'] - random) / (human - random) for r in top):.6f}" if top else "-"
+            print(f"{model} {game} {group['status']} {len(done)}/{len(rows)} "
+                  f"mean HNS={mean} minimum={floor:.6f} seeds={[r['seed'] for r in top]}")
+            for row in rows:
+                if row["status"] == "failed":
+                    print(f"  {retry_command(directory, row['id'])}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--all", action="store_true", help="Include completed and failed jobs")
@@ -115,6 +141,8 @@ def main(argv=None):
                 error = f" · {job['error']}" if job["error"] else ""
                 print(f"  {job['status']:<9} p={job['priority']}  {job['game']}/{job['seed']}  "
                       f"{device}{description}  [{progress}]  {job['id']}{error}")
+        if args.all:
+            report_screening(directory, models)
     except (KeyError, OSError, ValueError, sqlite3.Error) as error:
         print(f"큐 조회 오류 · {error}", file=sys.stderr)
         return 1

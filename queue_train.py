@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import socket
 import sqlite3
@@ -25,6 +26,8 @@ import uuid
 ROOT = Path(__file__).resolve().parent
 QUEUE_DIR = ROOT / "training_queue"
 GPU_MODELS = ("A6000", "3090", "TITAN_RTX")
+SCREENING_TARGET = 5
+SCREENING_TOLERANCE = 0.05
 WARMUP_STAGES = ("warmup", "retrieval", "baseline")
 
 
@@ -61,10 +64,15 @@ def warmup_key(model, config, *, hash_bits=None):
     if config["Evaluate"]["DuringTraining"] is not True:
         config.pop("Evaluate")
     for model_settings in config["Models"].values():
+        # The trainer adds parameter counts after constructing the models.
+        for key in tuple(model_settings):
+            if key.endswith("ParamNum"):
+                del model_settings[key]
         if "dtype" in model_settings:
             model_settings["dtype"] = str(model_settings["dtype"]).removeprefix("torch.")
     retrieval = config["JointTrainAgent"]["Retrieval"]
-    for key in ("enable", "save_warmup", "target", "anchor_weight", "batch_size_reduction", "hash_method"):
+    for key in ("enable", "save_warmup", "target", "anchor_weight", "anchor_weight_r",
+                "batch_size_reduction", "hash_method"):
         retrieval.pop(key, None)
     if hash_bits is not None:
         retrieval["hash_bits"] = hash_bits
@@ -115,6 +123,13 @@ def lock(path, *, blocking=True):
 
 def queue_directory():
     return Path(os.environ.get("DRAMA_QUEUE_DIR", str(QUEUE_DIR))).expanduser().resolve()
+
+
+def retry_command(directory, job_id):
+    command = ["python", "queue_train.py"]
+    if directory != queue_directory():
+        command.extend(["--queue-dir", str(directory)])
+    return shlex.join([*command, "retry", job_id])
 
 
 def stop_grace_seconds():
@@ -181,32 +196,50 @@ def job_row(row):
 
 
 class TrainingQueue:
-    def __init__(self, directory):
+    def __init__(self, directory, *, preview=False):
         self.directory = directory.resolve()
         self.database = self.directory / "queue.sqlite3"
-        self.directory.mkdir(parents=True, exist_ok=True)
-        with self.connect() as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS jobs(
-                seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, gpu_type TEXT NOT NULL,
-                priority INTEGER NOT NULL, status TEXT NOT NULL, fingerprint TEXT NOT NULL,
-                payload TEXT NOT NULL, worker TEXT, attempts INTEGER NOT NULL DEFAULT 0,
-                error TEXT, created REAL NOT NULL)""")
-            db.execute("CREATE INDEX IF NOT EXISTS job_claim ON jobs(gpu_type, status, priority DESC, seq)")
-            db.execute("CREATE INDEX IF NOT EXISTS job_fingerprint ON jobs(fingerprint)")
-            db.execute("CREATE TABLE IF NOT EXISTS experiments(name TEXT PRIMARY KEY, fingerprints TEXT NOT NULL)")
-            db.execute("CREATE TABLE IF NOT EXISTS migrations(id TEXT PRIMARY KEY)")
-            db.execute("CREATE TABLE IF NOT EXISTS seed_reservations(seed INTEGER PRIMARY KEY)")
-            db.execute("""CREATE TABLE IF NOT EXISTS game_seeds(
-                game TEXT NOT NULL, seed INTEGER NOT NULL, gpu_type TEXT NOT NULL, PRIMARY KEY(game, seed))""")
-            db.execute("""CREATE TABLE IF NOT EXISTS events(
-                seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL, event TEXT NOT NULL, details TEXT, time REAL NOT NULL)""")
+        self.preview = preview
+        if not preview:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            with self.connect() as db:
+                self.create_schema(db)
+
+    @staticmethod
+    def create_schema(db):
+        db.execute("""CREATE TABLE IF NOT EXISTS jobs(
+            seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, gpu_type TEXT NOT NULL,
+            priority INTEGER NOT NULL, status TEXT NOT NULL, fingerprint TEXT NOT NULL,
+            payload TEXT NOT NULL, worker TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+            error TEXT, created REAL NOT NULL)""")
+        db.execute("CREATE INDEX IF NOT EXISTS job_claim ON jobs(gpu_type, status, priority DESC, seq)")
+        db.execute("CREATE INDEX IF NOT EXISTS job_fingerprint ON jobs(fingerprint)")
+        db.execute("CREATE TABLE IF NOT EXISTS experiments(name TEXT PRIMARY KEY, fingerprints TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS migrations(id TEXT PRIMARY KEY)")
+        db.execute("CREATE TABLE IF NOT EXISTS seed_reservations(seed INTEGER PRIMARY KEY)")
+        db.execute("""CREATE TABLE IF NOT EXISTS game_seeds(
+            game TEXT NOT NULL, seed INTEGER NOT NULL, gpu_type TEXT NOT NULL, PRIMARY KEY(game, seed))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS events(
+            seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL, event TEXT NOT NULL, details TEXT, time REAL NOT NULL)""")
+
+        db.execute("""CREATE TABLE IF NOT EXISTS screening(
+            gpu_type TEXT NOT NULL, game TEXT NOT NULL, config TEXT NOT NULL, priority INTEGER NOT NULL,
+            reference TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'screening', PRIMARY KEY(gpu_type,game))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS screening_seeds(
+            gpu_type TEXT NOT NULL, game TEXT NOT NULL, seed INTEGER NOT NULL, job_id TEXT NOT NULL UNIQUE,
+            decision TEXT NOT NULL DEFAULT 'candidate', score REAL, source TEXT, PRIMARY KEY(gpu_type,game,seed))""")
 
     @contextmanager
     def connect(self):
-        db = sqlite3.connect(self.database, timeout=30)
+        db = sqlite3.connect(":memory:" if self.preview else self.database, timeout=30)
         db.row_factory = sqlite3.Row
         try:
+            if self.preview and self.database.is_file():
+                with closing(sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True, timeout=30)) as source:
+                    source.backup(db)
             db.execute("BEGIN IMMEDIATE")
+            if self.preview:
+                self.create_schema(db)
             with db:
                 yield db
         finally:
@@ -235,41 +268,45 @@ class TrainingQueue:
         with self.connect() as db:
             seeds = self.seed_candidates(*allocate, db, reserved=reserved_seeds) if allocate else None
             specs = build(seeds)
-            fingerprints = [fingerprint({key: value for key, value in spec.items() if key != "priority"})
-                            for spec in specs]
-            if experiment:
-                for model in {spec["gpu_type"] for spec in specs}:
-                    scope = json_text([experiment, model])
-                    membership = json_text(sorted({key for spec, key in zip(specs, fingerprints)
-                                                  if spec["gpu_type"] == model}))
-                    row = db.execute("SELECT fingerprints FROM experiments WHERE name=?", (scope,)).fetchone()
-                    if row and row[0] != membership:
-                        raise ValueError(f"{experiment!r} already identifies a different set of {model} jobs")
-                    db.execute("INSERT OR IGNORE INTO experiments VALUES (?,?)", (scope, membership))
-            if seeds is not None:
-                db.executemany("INSERT INTO seed_reservations VALUES (?)", ((seed,) for seed in seeds))
-            added = []
-            for index, (spec, signature) in enumerate(zip(specs, fingerprints)):
-                if migrations and not db.execute("INSERT OR IGNORE INTO migrations VALUES (?)",
-                                                 (migrations[index],)).rowcount:
-                    continue
-                existing = "SELECT 1 FROM jobs WHERE fingerprint=?"
-                if not experiment:
-                    existing += " AND status IN ('pending','running')"
-                if db.execute(existing, (signature,)).fetchone():
-                    continue
-                game, seed, model = (spec[key] for key in ("game", "seed", "gpu_type"))
-                owner = db.execute("SELECT gpu_type FROM game_seeds WHERE game=? AND seed=?", (game, seed)).fetchone()
-                if owner and owner[0] != model:
-                    raise ValueError(f"{game}/{seed} is already assigned to {owner[0]}")
-                db.execute("INSERT OR IGNORE INTO game_seeds VALUES (?,?,?)", (game, seed, model))
-                job_id = uuid.uuid4().hex
-                db.execute("""INSERT INTO jobs(id,gpu_type,priority,status,fingerprint,payload,created)
-                              VALUES(?,?,?,'pending',?,?,?)""",
-                           (job_id, model, spec["priority"], signature, json_text(spec), time.time()))
-                self.event(db, job_id, "enqueued")
-                added.append({**spec, "id": job_id})
-            return added
+            return self.insert_jobs(db, specs, experiment=experiment, migrations=migrations, seeds=seeds)
+
+    def insert_jobs(self, db, specs, *, experiment=None, migrations=None, seeds=None):
+        """Insert jobs within the caller's transaction, including any seed reservations."""
+        fingerprints = [fingerprint({key: value for key, value in spec.items() if key != "priority"})
+                        for spec in specs]
+        if experiment:
+            for model in {spec["gpu_type"] for spec in specs}:
+                scope = json_text([experiment, model])
+                membership = json_text(sorted({key for spec, key in zip(specs, fingerprints)
+                                              if spec["gpu_type"] == model}))
+                row = db.execute("SELECT fingerprints FROM experiments WHERE name=?", (scope,)).fetchone()
+                if row and row[0] != membership:
+                    raise ValueError(f"{experiment!r} already identifies a different set of {model} jobs")
+                db.execute("INSERT OR IGNORE INTO experiments VALUES (?,?)", (scope, membership))
+        if seeds is not None:
+            db.executemany("INSERT INTO seed_reservations VALUES (?)", ((seed,) for seed in seeds))
+        added = []
+        for index, (spec, signature) in enumerate(zip(specs, fingerprints)):
+            if migrations and not db.execute("INSERT OR IGNORE INTO migrations VALUES (?)",
+                                             (migrations[index],)).rowcount:
+                continue
+            existing = "SELECT 1 FROM jobs WHERE fingerprint=?"
+            if not experiment:
+                existing += " AND status IN ('pending','running')"
+            if db.execute(existing, (signature,)).fetchone():
+                continue
+            game, seed, model = (spec[key] for key in ("game", "seed", "gpu_type"))
+            owner = db.execute("SELECT gpu_type FROM game_seeds WHERE game=? AND seed=?", (game, seed)).fetchone()
+            if owner and owner[0] != model:
+                raise ValueError(f"{game}/{seed} is already assigned to {owner[0]}")
+            db.execute("INSERT OR IGNORE INTO game_seeds VALUES (?,?,?)", (game, seed, model))
+            job_id = uuid.uuid4().hex
+            db.execute("""INSERT INTO jobs(id,gpu_type,priority,status,fingerprint,payload,created)
+                          VALUES(?,?,?,'pending',?,?,?)""",
+                       (job_id, model, spec["priority"], signature, json_text(spec), time.time()))
+            self.event(db, job_id, "enqueued")
+            added.append({**spec, "id": job_id})
+        return added
 
     def job_dir(self, job_id):
         return self.directory / "jobs" / job_id
@@ -337,6 +374,15 @@ class TrainingQueue:
         with self.connect() as db:
             if db.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()[0] == "running":
                 self.set_status(db, job_id, status, error)
+                if status == "failed":
+                    print(f"Retry with {retry_command(self.directory, job_id)}", flush=True)
+                elif status == "completed":
+                    group = db.execute("SELECT gpu_type,game FROM screening_seeds "
+                                       "WHERE job_id=? AND decision='candidate'", (job_id,)).fetchone()
+                    if group:
+                        from queue_five_seeds import decide
+
+                        decide(self, db, group["gpu_type"], group["game"])
 
     def retry(self, job_id):
         with self.connect() as db:

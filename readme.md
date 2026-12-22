@@ -78,6 +78,53 @@ Drama supports three different dynamic models: _Transformer_, _Mamba_ and _Mamba
 
 ### GPU training queue
 
+#### Five-seed baseline selection and full FLASH
+
+Run these commands from the Drama directory in the `drama` environment. Each server uses
+its own existing SQLite queue. GPU detection uses the enabled games in
+`config_files/game_seeds/type_*.json` (15 on A6000 and 11 on 3090). To restrict either
+enqueue command, add e.g. `--gpu-type A6000 --games Pong Gopher`.
+
+```bash
+python enqueue_five_seeds.py --dry-run
+python enqueue_five_seeds.py
+bash 0_train.sh
+```
+
+Use another terminal to check progress and enqueue retrieval for games that have passed.
+Repeat the FLASH command as more games pass. Workers can keep running between submissions.
+
+```bash
+python queue_status.py --all
+python enqueue_flash.py --dry-run
+python enqueue_flash.py
+```
+
+- The first command adopts compatible shared-warmup baselines from the local queue across
+  experiments, counts each game/seed once and queues only missing candidates. New jobs collect
+  a shared warmup at the first episode boundary at or after 50,000 steps and run baseline only.
+  Both branches stop model updates at 100,000 steps and evaluate 10 episodes at 105,000.
+- Once all candidates for a game finish, the queue ranks their baseline scores. The top five
+  pass when their mean HNS is at least DramaXS paper HNS minus 0.05. The calculation uses
+  the same Random, Human and DramaXS scores as `check_shared_warmup_results.py`.
+  Otherwise the queue keeps the top four and automatically adds one new seed. Rejected
+  jobs and files remain available. The accepted set is saved in SQLite and stays fixed.
+- Failed candidates block only their own game. Use the printed `python queue_train.py retry JOB_ID`
+  command. If an evaluation or warmup is invalid, repair the reported files and run
+  `enqueue_five_seeds.py` again. `queue_status.py --all` shows the screening decisions.
+  The older Excel checker's recommendations can include retrieval scores and are separate
+  from this baseline-only selection.
+- `enqueue_flash.py` pins each retrieval run to the accepted baseline's exact warmup. It
+  skips missing or invalid warmups and already registered runs, including failed runs.
+  The only retrieval setting is full FLASH with PCA-ITQ, 10 bits, target 4, z-score 3.5,
+  offset −2 and `anchor_weight_r=1`. No ablations are added.
+- Both commands support `--dry-run` (isolated SQLite snapshot), `--no-wandb`, `--queue-dir`
+  and `--priority`. Default priorities are 10 for screening and 0 for FLASH. The first
+  screening request fixes the settings and priority for subsequent replacements.
+  Set `DRAMA_QUEUE_DIR` for all commands and workers when using a custom queue.
+
+#### General queue commands
+
 Activate the `drama` environment and run the commands from the Drama directory. GPU pools are
 `3090`, `A6000`, and `TITAN_RTX` (`titan` also works). TITAN RTX jobs disable Drama's
 BF16 autocast and use the configured model dtypes. The default dtypes are FP32.

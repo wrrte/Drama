@@ -106,13 +106,7 @@ class JobRunner:
         if provenance and provenance.get("gpu_type") != model:
             raise ValueError(f"Shared warmup was collected on {provenance.get('gpu_type')}, expected {model}")
         if warmup_key(model, config) != self.job["warmup_key"]:
-            # The trainer adds parameter counts to the checkpoint config after model construction.
-            for settings in config["Models"].values():
-                for key in tuple(settings):
-                    if key.endswith("ParamNum"):
-                        del settings[key]
-            if warmup_key(model, config) != self.job["warmup_key"]:
-                raise ValueError(f"Shared warmup configuration does not match this job: {path}")
+            raise ValueError(f"Shared warmup configuration does not match this job: {path}")
         return {"checkpoint": str(path), "run_id": path.parent.name, "state": "completed", "gpu_type": model}
 
     def select_warmup(self):

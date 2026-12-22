@@ -311,11 +311,13 @@ def inspect_evaluation(path, warmup, resume, records=None, archive=None, *, queu
             raise ValueError("No finished evaluation score for this run ID")
         score, source = finite_number(row["Eval Return"]), "W&B CSV"
     models = config["Models"]
+    weight = (f"r={retrieval['anchor_weight_r']}" if retrieval.get("anchor_weight_r") is not None
+              else retrieval.get("anchor_weight"))
     setting = (enabled, models["WorldModel"]["Backbone"], models["Agent"]["Policy"],
                retrieval.get("hash_bits") if enabled else None,
                retrieval.get("target") if enabled else None,
                retrieval.get("anchor_offset") if enabled else None,
-               retrieval.get("anchor_weight") if enabled else None,
+               weight if enabled else None,
                retrieval.get("batch_size_reduction") if enabled else None)
     return Evaluation(warmup, run_id, setting, score, source)
 

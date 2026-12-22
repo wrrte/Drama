@@ -96,8 +96,11 @@ def collect(jobs, *, offline, entity, project):
                 config["Models"]["WorldModel"]["Backbone"], config["Models"]["Agent"]["Policy"], setting,
                 retrieval["warmup_steps"] if "warmup" in job["stages"] else None,
                 warmup.get("next_step"), retrieval["batch_size_reduction"], retrieval["hash_bits"],
-                retrieval["target"], retrieval["anchor_offset"], retrieval["anchor_weight"],
-                score, hns, source, run_id, run_url, warmup.get("run_id"), warmup.get("checkpoint"), error,
+                retrieval["target"], retrieval["anchor_offset"],
+                f"r={retrieval['anchor_weight_r']}" if retrieval.get("anchor_weight_r") is not None
+                else retrieval["anchor_weight"],
+                score, hns, source, run_id, run_url, warmup.get("run_id"),
+                warmup.get("checkpoint") or job.get("resume_from"), error,
             ))))
     return rows
 
@@ -114,6 +117,9 @@ def save_excel(path, rows, jobs=()):
     states = defaultdict(Counter)
     by_job = defaultdict(dict)
     comparisons = {job["id"]: job["comparison_group"] for job in jobs if job.get("comparison_group")}
+    # Full FLASH can follow an existing baseline from a different experiment.
+    matched = {job["id"]: job["baseline_job_id"] for job in jobs if job.get("baseline_job_id")}
+    matched_ids = set(matched.values())
     sweep_baselines = {}
     sweep_retrievals = set()
     runs = book.create_sheet("Runs")
@@ -143,7 +149,13 @@ def save_excel(path, rows, jobs=()):
         on, off = stages.get("retrieval", {}), stages.get("baseline", {})
         first = on or off
         comparison = comparisons.get(first["Job ID"])
-        if comparison and on:
+        if on and first["Job ID"] in matched:
+            baseline = by_job.get(matched[first["Job ID"]], {}).get("baseline")
+            if baseline and on["Warmup Path"] and baseline["Warmup Path"] == on["Warmup Path"]:
+                off = baseline
+        elif not on and first["Job ID"] in matched_ids:
+            continue
+        elif comparison and on:
             off = sweep_baselines.get((comparison, on["Warmup Path"]), off)
         elif comparison in sweep_retrievals:
             continue
@@ -223,7 +235,7 @@ def main(args):
         write_atomic(output, contents.getvalue())
         manifest_jobs = [{key: job.get(key) for key in ("id", "experiment", "gpu_type", "game", "seed", "stages",
                                                       "config", "warmup_key", "resume_from", "warmup_hash_bits",
-                                                      "comparison_group")} for job in jobs]
+                                                      "comparison_group", "baseline_job_id")} for job in jobs]
         write_json(manifest, {"experiment": args.experiment, "jobs": manifest_jobs})
         print(f"{len(jobs)} jobs, {len(rows)} stages → {output}")
         if args.excel or args.excel_output:
